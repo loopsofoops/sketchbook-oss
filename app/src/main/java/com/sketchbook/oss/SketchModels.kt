@@ -109,10 +109,12 @@ data class TemporalAnimatedStroke(
     val hueShift: Float,
     val vmCode: String = "",
     val isErase: Boolean = false,
-    val nodes: MutableList<TemporalDabNode> = mutableListOf()
+    val nodes: MotionNodes = MotionNodes()
 ) {
+    internal val kernel = MotionPrograms.lookup(vmCode)
+    internal val hsl = ColorStudioState.colorToHsl(color)
     fun deepCopy(): TemporalAnimatedStroke {
-        return copy(nodes = nodes.toMutableList())
+        return copy(nodes = nodes.duplicate())
     }
 }
 
@@ -368,11 +370,6 @@ data class CanvasPreset(
     var height: Int
 )
 
-private data class ProjectSnapshot(
-    val bitmap: Bitmap,
-    val temporalStrokes: List<TemporalAnimatedStroke>
-)
-
 class SketchProjectState(
     var name: String = nextDefaultName(),
     var width: Int = 1080,
@@ -383,93 +380,30 @@ class SketchProjectState(
 ) {
     var canvasBitmap: Bitmap? = null
     val temporalStrokes = mutableListOf<TemporalAnimatedStroke>()
-    private val undoStack = ArrayDeque<ProjectSnapshot>()
-    private val redoStack = ArrayDeque<ProjectSnapshot>()
-
+    internal val history = TileHistory(this)
+    private var layerCanvas: Canvas? = null
     fun ensureCanvasBitmap(): Bitmap {
-        val targetW = width.coerceIn(1, 8192)
-        val targetH = height.coerceIn(1, 8192)
-
-        var bmp = canvasBitmap
-        if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
-            bmp = try {
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            } catch (_: OutOfMemoryError) {
-                System.gc()
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            }
-            val c = Canvas(bmp!!)
-            c.drawColor(Color.TRANSPARENT)
-            canvasBitmap = bmp
-        }
-        return bmp!!
+        val b = canvasBitmap
+        val w = width.coerceIn(1,8192)
+        val h = height.coerceIn(1,8192)
+        if (b != null && !b.isRecycled && b.width == w && b.height == h) return b
+        val replacement = Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+        layerCanvas = null
+        canvasBitmap = replacement
+        return replacement
     }
-
-    fun pushUndoSnapshot() {
-        val current = canvasBitmap ?: return
-        if (current.isRecycled) return
-        try {
-            val copyBmp = current.copy(Bitmap.Config.ARGB_8888, true)
-            val copyTemporal = temporalStrokes.map { it.deepCopy() }
-            undoStack.addLast(ProjectSnapshot(copyBmp, copyTemporal))
-
-            val bytesPerBmp = (current.width.toLong() * current.height.toLong() * 4L).coerceAtLeast(1L)
-            val maxSteps = (160_000_000L / bytesPerBmp).toInt().coerceIn(3, 18)
-            while (undoStack.size > maxSteps) {
-                val old = undoStack.removeFirst()
-                if (!old.bitmap.isRecycled) old.bitmap.recycle()
-            }
-            for (s in redoStack) {
-                if (!s.bitmap.isRecycled) s.bitmap.recycle()
-            }
-            redoStack.clear()
-        } catch (_: OutOfMemoryError) {
-            if (undoStack.isNotEmpty()) {
-                val old = undoStack.removeFirst()
-                if (!old.bitmap.isRecycled) old.bitmap.recycle()
-            }
-        }
-    }
-
-    fun canUndo(): Boolean = undoStack.isNotEmpty()
-    fun canRedo(): Boolean = redoStack.isNotEmpty()
-
-    fun undo(): Boolean {
-        if (undoStack.isEmpty()) return false
-        val current = canvasBitmap
-        if (current != null && !current.isRecycled) {
-            redoStack.addLast(ProjectSnapshot(current, temporalStrokes.map { it.deepCopy() }))
-        }
-        val prev = undoStack.removeLast()
-        canvasBitmap = prev.bitmap
-        temporalStrokes.clear()
-        temporalStrokes.addAll(prev.temporalStrokes)
-        isDirty = true
-        return true
-    }
-
-    fun redo(): Boolean {
-        if (redoStack.isEmpty()) return false
-        val current = canvasBitmap
-        if (current != null && !current.isRecycled) {
-            undoStack.addLast(ProjectSnapshot(current, temporalStrokes.map { it.deepCopy() }))
-        }
-        val next = redoStack.removeLast()
-        canvasBitmap = next.bitmap
-        temporalStrokes.clear()
-        temporalStrokes.addAll(next.temporalStrokes)
-        isDirty = true
-        return true
-    }
-
+    fun raster(): Canvas = layerCanvas ?: Canvas(ensureCanvasBitmap()).also { layerCanvas = it }
+    fun pushUndoSnapshot() = history.begin()
+    fun canUndo() = history.canUndo()
+    fun canRedo() = history.canRedo()
+    fun undo() = history.move(true)
+    fun redo() = history.move(false)
     fun releaseAll() {
+        layerCanvas = null
+        history.clear()
         canvasBitmap?.let { if (!it.isRecycled) it.recycle() }
         canvasBitmap = null
         temporalStrokes.clear()
-        for (s in undoStack) if (!s.bitmap.isRecycled) s.bitmap.recycle()
-        for (s in redoStack) if (!s.bitmap.isRecycled) s.bitmap.recycle()
-        undoStack.clear()
-        redoStack.clear()
     }
 
     fun hasAnimatedStrokes(): Boolean {

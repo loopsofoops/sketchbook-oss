@@ -223,6 +223,7 @@ object ProjectStorageManager {
             val exactW = project.width.coerceAtLeast(1); val exactH = project.height.coerceAtLeast(1)
             val layerBmp = project.ensureCanvasBitmap()
             val outBmp = Bitmap.createBitmap(exactW, exactH, Bitmap.Config.ARGB_8888)
+            try {
             val vm = BrushShaderVM()
             renderCompositeFrame(outBmp, layerBmp, temporalStrokesSnapshot, paperColor, snapshotTimeSec, vm)
             val savedPngLocation = saveImageToMediaStoreOrDisk(
@@ -233,8 +234,10 @@ object ProjectStorageManager {
             val tiffFile = File(tiffDir, "$finalName.tif")
             FileOutputStream(tiffFile).use { fos -> writeSketchbookTiff(outBmp, fos, exactW, exactH) }
             val savedTiffLocation = saveTiffToPublicStorage(context, tiffFile, "$finalName.tif")
-            outBmp.recycle()
             Result.success("$savedPngLocation + $savedTiffLocation")
+            } finally { outBmp.recycle() }
+        } catch (_: OutOfMemoryError) {
+            Result.failure(IllegalStateException("Insufficient memory to export this canvas"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -251,6 +254,7 @@ object ProjectStorageManager {
             val exactW = project.width.coerceAtLeast(1); val exactH = project.height.coerceAtLeast(1)
             val layerBmp = project.ensureCanvasBitmap()
             val outBmp = Bitmap.createBitmap(exactW, exactH, Bitmap.Config.ARGB_8888)
+            try {
             val vm = BrushShaderVM()
             renderCompositeFrame(outBmp, layerBmp, temporalStrokesSnapshot, paperColor, snapshotTimeSec, vm)
             val loc = when (formatCode.uppercase()) {
@@ -268,8 +272,10 @@ object ProjectStorageManager {
                     context, outBmp, safeBase, "png", "image/png", Bitmap.CompressFormat.PNG, 100
                 )
             }
-            outBmp.recycle()
             Result.success("$loc (${exactW}×${exactH})")
+            } finally { outBmp.recycle() }
+        } catch (_: OutOfMemoryError) {
+            Result.failure(IllegalStateException("Insufficient memory to export this canvas"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -300,6 +306,8 @@ object ProjectStorageManager {
                     paperColor, startTimeSec, clampedDuration, onProgress = onProgress
                 )
             }
+        } catch (_: OutOfMemoryError) {
+            Result.failure(IllegalStateException("Insufficient memory to export this canvas"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -367,6 +375,11 @@ object ProjectStorageManager {
         }
 
         val enc = encoder ?: throw IllegalStateException("Video encoder unavailable")
+        var pendingSurface: Surface?=null
+        var pendingMuxer: MediaMuxer?=null
+        var pendingEgl: EglBitmapSurfaceRenderer?=null
+        var pendingBase: Bitmap?=null
+        try {
         val vc = try { enc.codecInfo.getCapabilitiesForType(codecMime).videoCapabilities } catch (_: Exception) { null }
         val (vidW, vidH) = resolveSupportedVideoSize(vc, srcW, srcH)
         val targetBitrate = vc?.bitrateRange?.clamp(28_000_000) ?: 24_000_000
@@ -398,11 +411,11 @@ object ProjectStorageManager {
             enc.configure(fbFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
 
-        val inputSurface = enc.createInputSurface()
+        val inputSurface = enc.createInputSurface().also { pendingSurface=it }
         enc.start()
 
         val muxerFormat = if (isWebm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-        val muxer = MediaMuxer(tempFile.absolutePath, muxerFormat)
+        val muxer = MediaMuxer(tempFile.absolutePath, muxerFormat).also { pendingMuxer=it }
         var trackIndex = -1
         var muxerStarted = false
         var lastWrittenPtsUs = -1L
@@ -410,7 +423,7 @@ object ProjectStorageManager {
 
         fun drainEncoder(endOfStream: Boolean) {
             if (endOfStream) {
-                try { enc.signalEndOfInputStream() } catch (_: Exception) {}
+                enc.signalEndOfInputStream()
             }
             val timeoutUs = if (endOfStream) 5_000L else 0L
             var eosRetries = 0
@@ -419,7 +432,7 @@ object ProjectStorageManager {
                 if (outStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!endOfStream) break
                     eosRetries++
-                    if (eosRetries > 250) break
+                    check(eosRetries <= 800) { "Encoder did not finish" }
                 } else if (outStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (!muxerStarted) {
                         trackIndex = muxer.addTrack(enc.outputFormat)
@@ -446,11 +459,11 @@ object ProjectStorageManager {
 
         val vm = BrushShaderVM()
         for (ts in temporalStrokes) {
-            if (ts.vmCode.isNotEmpty()) vm.getCompiledProgram(ts.vmCode)
+            if (ts.kernel < 0) vm.getCompiledProgram(ts.vmCode)
         }
 
-        val eglHelper = EglBitmapSurfaceRenderer(inputSurface, vidW, vidH, layerBmp.width, layerBmp.height)
-        val staticBaseBmp = createPrebakedStaticBitmap(vidW, vidH, layerBmp, paperColor)
+        val eglHelper = EglBitmapSurfaceRenderer(inputSurface, vidW, vidH, layerBmp.width, layerBmp.height).also { pendingEgl=it }
+        val staticBaseBmp = createPrebakedStaticBitmap(vidW, vidH, layerBmp, paperColor).also { pendingBase=it }
         val gpuBatcher = GpuShapeBatcher(65536).apply {
             onFlushCallback = { batch -> eglHelper.drawGpuShapeBatch(batch) }
         }
@@ -459,7 +472,6 @@ object ProjectStorageManager {
         val mbpsStr = String.format("%.0f Mbps", targetBitrate / 1_000_000f)
         val durLabel = if (durationSec % 1f == 0f) String.format("%.0fs", durationSec) else String.format("%.1fs", durationSec)
 
-        try {
             eglHelper.uploadBaseTextureOnce(staticBaseBmp)
             staticBaseBmp.recycle()
 
@@ -487,19 +499,21 @@ object ProjectStorageManager {
                 }
             }
             drainEncoder(endOfStream = true)
+            check(muxerStarted && lastWrittenPtsUs >= 0L) { "Encoder produced no frames" }
+            muxer.stop()
+            muxer.release()
+            pendingMuxer=null
+            val savedPath = saveVideoToMediaStoreOrDisk(context, tempFile, "$baseName.$ext", outMime)
+            return Result.success("$savedPath ($durLabel ${vidW}×${vidH} ${fps}fps $mbpsStr)")
         } finally {
-            if (!staticBaseBmp.isRecycled) staticBaseBmp.recycle()
-            eglHelper.release()
-            try { enc.stop() } catch (_: Exception) {}
-            try { enc.release() } catch (_: Exception) {}
-            try { inputSurface.release() } catch (_: Exception) {}
-            if (muxerStarted) { try { muxer.stop() } catch (_: Exception) {} }
-            try { muxer.release() } catch (_: Exception) {}
+            pendingBase?.let { if (!it.isRecycled) it.recycle() }
+            try { pendingEgl?.release() } catch (_:Exception) {}
+            try { enc.stop() } catch (_:Exception) {}
+            try { enc.release() } catch (_:Exception) {}
+            try { pendingSurface?.release() } catch (_:Exception) {}
+            try { pendingMuxer?.release() } catch (_:Exception) {}
+            tempFile.delete()
         }
-
-        val savedPath = saveVideoToMediaStoreOrDisk(context, tempFile, "$baseName.$ext", outMime)
-        tempFile.delete()
-        return Result.success("$savedPath ($durLabel ${vidW}×${vidH} ${fps}fps $mbpsStr)")
     }
 
     private class GifWorkerSlot(gifW: Int, gifH: Int, baseBuf: ByteBuffer?) {
@@ -509,16 +523,10 @@ object ProjectStorageManager {
         val baseSlice: ByteBuffer? = baseBuf?.duplicate()
         val pixels: IntArray = IntArray(gifW * gifH)
         val indices: ByteArray = ByteArray(gifW * gifH)
-        val lzwTable: IntArray = IntArray(4096 * 256)
-        var lzwGen: Int = 1
+        val lzwTable: IntArray = IntArray(8192)
         val subBlock: ByteArray = ByteArray(256)
         val frameOut: ByteArrayOutputStream = ByteArrayOutputStream(max(4096, gifW * gifH / 3))
 
-        fun nextGeneration(): Int {
-            lzwGen++
-            if (lzwGen >= 0x7FFFF) { lzwTable.fill(0); lzwGen = 1 }
-            return lzwGen
-        }
         fun release() { if (!bmp.isRecycled) bmp.recycle() }
     }
 
@@ -536,15 +544,39 @@ object ProjectStorageManager {
         val totalFrames = (fps * clampedGifDur).roundToInt().coerceIn(10, 600)
         val tempFile = File(context.cacheDir, "anim_gif_${System.currentTimeMillis()}.gif")
 
+        try {
+            writeGif(tempFile,gifW,gifH,totalFrames,delayCs,layerBmp,temporalStrokes,paperColor,startTimeSec,fps,onProgress)
+            val savedPath = saveRawFileToPictures(context, tempFile, "$baseName.gif", "image/gif")
+            return Result.success("$savedPath (${gifW}×${gifH} Loop GIF)")
+        } finally { tempFile.delete() }
+    }
+
+    internal fun writeGif(tempFile:File,gifW:Int,gifH:Int,totalFrames:Int,delayCs:Int,layerBmp:Bitmap,
+                          temporalStrokes:List<TemporalAnimatedStroke>,paperColor:Int,startTimeSec:Float,
+                          fps:Int,onProgress:(Float,String)->Unit) {
         val warmupVm = BrushShaderVM()
         for (ts in temporalStrokes) {
-            if (ts.vmCode.isNotEmpty()) warmupVm.getCompiledProgram(ts.vmCode)
+            if (ts.kernel < 0) warmupVm.getCompiledProgram(ts.vmCode)
         }
 
         val hasEraseTemporal = temporalStrokes.any { it.isErase }
         val prebakedBase = if (!hasEraseTemporal) createPrebakedStaticBuffer(gifW, gifH, layerBmp, paperColor) else null
         val bayer4 = intArrayOf(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
-        val numWorkers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        // Leave headroom for Android, the compositor and the active canvas on the T4x.
+        val runtime=Runtime.getRuntime()
+        val available=runtime.maxMemory()-(runtime.totalMemory()-runtime.freeMemory())
+        val byMemory=(available/(gifW*gifH*12L+1048576L)).coerceIn(1,4).toInt()
+        val numWorkers = min(byMemory,(runtime.availableProcessors()-1).coerceIn(1,4))
+        val red=IntArray(4096)
+        val green=IntArray(4096)
+        val blue=IntArray(4096)
+        for(i in 0..4095) {
+            val d=(bayer4[i ushr 8]-7)*3+127
+            val c=i and 255
+            blue[i]=((c*5+d)/255).coerceIn(0,5)
+            red[i]=42*blue[i]
+            green[i]=6*((c*6+d)/255).coerceIn(0,6)
+        }
         val executor = Executors.newFixedThreadPool(numWorkers)
         val slots = Array(numWorkers) { GifWorkerSlot(gifW, gifH, prebakedBase) }
 
@@ -595,11 +627,8 @@ object ProjectStorageManager {
                                 for (x in 0 until gifW) {
                                     val c = pixels[pIdx]
                                     val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
-                                    val d = (bayer4[yRow or (x and 3)] - 7) * 3
-                                    val ri = ((r * 5 + d + 127) / 255).coerceIn(0, 5)
-                                    val gi = ((g * 6 + d + 127) / 255).coerceIn(0, 6)
-                                    val bi = ((b * 5 + d + 127) / 255).coerceIn(0, 5)
-                                    indices[pIdx] = ((ri * 7 + gi) * 6 + bi).toByte()
+                                    val row=(yRow or (x and 3)) shl 8
+                                    indices[pIdx]=(red[row+r]+green[row+g]+blue[row+b]).toByte()
                                     pIdx++
                                 }
                             }
@@ -630,7 +659,7 @@ object ProjectStorageManager {
 
                             val clearCode = 256; val endCode = 257
                             var codeSize = 9; var nextCode = 258
-                            var gen = slot.nextGeneration(); var genShift = gen shl 12
+                            lzwTable.fill(0)
 
                             emitCode(clearCode, codeSize)
                             var prefix = indices[0].toInt() and 0xFF
@@ -638,31 +667,37 @@ object ProjectStorageManager {
                             for (i in 1 until totalPx) {
                                 val k = indices[i].toInt() and 0xFF
                                 val tIdx = (prefix shl 8) or k
-                                val ent = lzwTable[tIdx]
-                                if ((ent ushr 12) == gen) {
+                                // 20-bit prefix/suffix and 12-bit code. At most 3838 occupied slots.
+                                var bucket = (tIdx * -1640531527) ushr 19
+                                while(lzwTable[bucket]!=0 && (lzwTable[bucket] ushr 12)!=tIdx)
+                                    bucket=(bucket+1) and 8191
+                                val ent = lzwTable[bucket]
+                                if (ent != 0) {
                                     prefix = ent and 0xFFF
                                 } else {
                                     emitCode(prefix, codeSize)
                                     if (nextCode < 4096) {
-                                        lzwTable[tIdx] = genShift or nextCode
+                                        lzwTable[bucket] = (tIdx shl 12) or nextCode
                                         if (nextCode == (1 shl codeSize) && codeSize < 12) codeSize++
                                         nextCode++
                                     } else {
                                         emitCode(clearCode, codeSize)
                                         codeSize = 9; nextCode = 258
-                                        gen = slot.nextGeneration(); genShift = gen shl 12
+                                        lzwTable.fill(0)
                                     }
                                     prefix = k
                                 }
                             }
-                            emitCode(prefix, codeSize); emitCode(endCode, codeSize)
+                            emitCode(prefix, codeSize)
+                            if(nextCode==(1 shl codeSize) && codeSize<12) codeSize++
+                            emitCode(endCode, codeSize)
                             if (bitCnt > 0) subBlock[subLen++] = (bitBuf and 0xFF).toByte()
                             if (subLen > 0) { fOut.write(subLen); fOut.write(subBlock, 0, subLen) }
                             fOut.write(0)
                         })
                     }
 
-                    executor.invokeAll(tasks)
+                    for (future in executor.invokeAll(tasks)) future.get()
                     for (w in 0 until batchCount) slots[w].frameOut.writeTo(out)
                     val doneFrames = batchStart + batchCount
                     val frac = doneFrames.toFloat() / totalFrames.toFloat()
@@ -676,9 +711,6 @@ object ProjectStorageManager {
             for (s in slots) s.release()
         }
 
-        val savedPath = saveRawFileToPictures(context, tempFile, "$baseName.gif", "image/gif")
-        tempFile.delete()
-        return Result.success("$savedPath (${gifW}×${gifH} Loop GIF)")
     }
 
     private class EglBitmapSurfaceRenderer(
@@ -695,6 +727,7 @@ object ProjectStorageManager {
         private var shapeProgramId: Int = 0
         private var texId: Int = 0
         private var shapeVboId: Int = 0
+        private val locations=IntArray(7)
         private val vertexBuf: FloatBuffer
         private val texCoordBuf: FloatBuffer
         private val uTransformScaleX: Float
@@ -718,9 +751,13 @@ object ProjectStorageManager {
                 put(texs); position(0)
             }
 
+            try { initialize(surface) } catch (e:Throwable) { release(); throw e }
+        }
+
+        private fun initialize(surface: Surface) {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             val vers = IntArray(2)
-            EGL14.eglInitialize(eglDisplay, vers, 0, vers, 1)
+            check(EGL14.eglInitialize(eglDisplay, vers, 0, vers, 1))
 
             val attribList = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
@@ -740,7 +777,7 @@ object ProjectStorageManager {
             val ctxAttribs = intArrayOf(0x3098, 2, EGL14.EGL_NONE)
             eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
             eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext))
 
             val vTexShader = compileShader(
                 GLES20.GL_VERTEX_SHADER,
@@ -780,6 +817,19 @@ object ProjectStorageManager {
             GLES20.glAttachShader(shapeProgramId, vShapeShader)
             GLES20.glAttachShader(shapeProgramId, fShapeShader)
             GLES20.glLinkProgram(shapeProgramId)
+            val linked=IntArray(1)
+            for (id in intArrayOf(shapeProgramId,texProgramId)) {
+                GLES20.glGetProgramiv(id,GLES20.GL_LINK_STATUS,linked,0)
+                check(linked[0]!=0) { GLES20.glGetProgramInfoLog(id) }
+            }
+            locations[0]=GLES20.glGetAttribLocation(texProgramId, "aPosition")
+            locations[1]=GLES20.glGetAttribLocation(texProgramId, "aTexCoord")
+            locations[2]=GLES20.glGetUniformLocation(shapeProgramId, "uTransform")
+            locations[3]=GLES20.glGetAttribLocation(shapeProgramId, "aPos")
+            locations[4]=GLES20.glGetAttribLocation(shapeProgramId, "aUV")
+            locations[5]=GLES20.glGetAttribLocation(shapeProgramId, "aColor")
+            locations[6]=GLES20.glGetAttribLocation(shapeProgramId, "aFeather")
+            check(locations.all { it>=0 })
 
             val texArr = IntArray(1)
             GLES20.glGenTextures(1, texArr, 0)
@@ -802,6 +852,9 @@ object ProjectStorageManager {
             val sh = GLES20.glCreateShader(type)
             GLES20.glShaderSource(sh, src)
             GLES20.glCompileShader(sh)
+            val status=IntArray(1)
+            GLES20.glGetShaderiv(sh,GLES20.GL_COMPILE_STATUS,status,0)
+            check(status[0]!=0) { GLES20.glGetShaderInfoLog(sh) }
             return sh
         }
 
@@ -815,8 +868,8 @@ object ProjectStorageManager {
             GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glUseProgram(texProgramId)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
-            val aPos = GLES20.glGetAttribLocation(texProgramId, "aPosition")
-            val aTex = GLES20.glGetAttribLocation(texProgramId, "aTexCoord")
+            val aPos = locations[0]
+            val aTex = locations[1]
             GLES20.glEnableVertexAttribArray(aPos)
             GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, vertexBuf)
             GLES20.glEnableVertexAttribArray(aTex)
@@ -838,7 +891,7 @@ object ProjectStorageManager {
             }
 
             GLES20.glUseProgram(shapeProgramId)
-            val uTrans = GLES20.glGetUniformLocation(shapeProgramId, "uTransform")
+            val uTrans = locations[2]
             GLES20.glUniform4f(uTrans, uTransformScaleX, uTransformScaleY, uTransformOffX, uTransformOffY)
 
             val buf = batcher.vertexBuffer
@@ -848,10 +901,10 @@ object ProjectStorageManager {
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, shapeVboId)
             GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, count * stride, buf)
 
-            val aPos = GLES20.glGetAttribLocation(shapeProgramId, "aPos")
-            val aUV = GLES20.glGetAttribLocation(shapeProgramId, "aUV")
-            val aCol = GLES20.glGetAttribLocation(shapeProgramId, "aColor")
-            val aFea = GLES20.glGetAttribLocation(shapeProgramId, "aFeather")
+            val aPos = locations[3]
+            val aUV = locations[4]
+            val aCol = locations[5]
+            val aFea = locations[6]
 
             GLES20.glEnableVertexAttribArray(aPos)
             GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, stride, 0)
@@ -874,7 +927,7 @@ object ProjectStorageManager {
 
         fun endGpuFrame(ptsNs: Long) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
-            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+            check(EGL14.eglSwapBuffers(eglDisplay, eglSurface))
         }
 
         fun release() {
@@ -887,6 +940,18 @@ object ProjectStorageManager {
             eglDisplay = EGL14.EGL_NO_DISPLAY
             eglContext = EGL14.EGL_NO_CONTEXT
             eglSurface = EGL14.EGL_NO_SURFACE
+        }
+    }
+
+    private inline fun publish(resolver:android.content.ContentResolver,uri:android.net.Uri,write:(OutputStream)->Unit) {
+        var done=false
+        try {
+            checkNotNull(resolver.openOutputStream(uri)).use { write(it) }
+            val values=ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) }
+            check(resolver.update(uri,values,null,null)>0)
+            done=true
+        } finally {
+            if(!done) try { resolver.delete(uri,null,null) } catch (_:Exception) {}
         }
     }
 
@@ -903,12 +968,9 @@ object ProjectStorageManager {
                 }
                 val dlUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dlValues)
                 if (dlUri != null) {
-                    resolver.openOutputStream(dlUri)?.use { out ->
-                        FileInputStream(srcFile).use { inp -> inp.copyTo(out) }
+                    publish(resolver,dlUri) { out ->
+                        FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
                     }
-                    dlValues.clear()
-                    dlValues.put(MediaStore.Downloads.IS_PENDING, 0)
-                    resolver.update(dlUri, dlValues, null, null)
                     savedLoc = "Download/SketchBookOSS/$fileName"
                 }
             } catch (_: Exception) {}
@@ -923,12 +985,9 @@ object ProjectStorageManager {
                 }
                 val picUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, picValues)
                 if (picUri != null) {
-                    resolver.openOutputStream(picUri)?.use { out ->
-                        FileInputStream(srcFile).use { inp -> inp.copyTo(out) }
+                    publish(resolver,picUri) { out ->
+                        FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
                     }
-                    picValues.clear()
-                    picValues.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    resolver.update(picUri, picValues, null, null)
                     if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
                 }
             } catch (_: Exception) {}
@@ -939,7 +998,7 @@ object ProjectStorageManager {
             val pubDl = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SketchBookOSS")
             if (!pubDl.exists()) pubDl.mkdirs()
             val dlFile = File(pubDl, fileName)
-            FileInputStream(srcFile).use { inp -> FileOutputStream(dlFile).use { out -> inp.copyTo(out) } }
+            FileInputStream(srcFile).use { inp -> FileOutputStream(dlFile).use { out -> inp.copyTo(out,131072) } }
             savedLoc = "Download/SketchBookOSS/$fileName"
         } catch (_: Exception) {}
 
@@ -947,7 +1006,7 @@ object ProjectStorageManager {
             val pubPic = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "SketchBookOSS")
             if (!pubPic.exists()) pubPic.mkdirs()
             val picFile = File(pubPic, fileName)
-            FileInputStream(srcFile).use { inp -> FileOutputStream(picFile).use { out -> inp.copyTo(out) } }
+            FileInputStream(srcFile).use { inp -> FileOutputStream(picFile).use { out -> inp.copyTo(out,131072) } }
             if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
         } catch (_: Exception) {}
 
@@ -955,7 +1014,7 @@ object ProjectStorageManager {
         val fbDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, "SketchBookOSS")
         if (!fbDir.exists()) fbDir.mkdirs()
         val fbFile = File(fbDir, fileName)
-        FileInputStream(srcFile).use { inp -> FileOutputStream(fbFile).use { out -> inp.copyTo(out) } }
+        FileInputStream(srcFile).use { inp -> FileOutputStream(fbFile).use { out -> inp.copyTo(out,131072) } }
         return fbFile.absolutePath
     }
 
@@ -979,14 +1038,11 @@ object ProjectStorageManager {
             }
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
+                publish(resolver,uri) { out ->
                     BufferedOutputStream(out, 131072).use { bos ->
-                        bmp.compress(format, quality, bos)
+                        check(bmp.compress(format, quality, bos)) { "Image compression failed" }
                     }
                 }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
                 return "Pictures/SketchBookOSS/$fileName"
             }
         }
@@ -996,7 +1052,7 @@ object ProjectStorageManager {
         val outFile = File(pubPic, fileName)
         return try {
             BufferedOutputStream(FileOutputStream(outFile), 131072).use { out ->
-                bmp.compress(format, quality, out)
+                check(bmp.compress(format, quality, out)) { "Image compression failed" }
             }
             outFile.absolutePath
         } catch (_: Exception) {
@@ -1004,7 +1060,7 @@ object ProjectStorageManager {
             if (!fallbackDir.exists()) fallbackDir.mkdirs()
             val fbFile = File(fallbackDir, fileName)
             BufferedOutputStream(FileOutputStream(fbFile), 131072).use { out ->
-                bmp.compress(format, quality, out)
+                check(bmp.compress(format, quality, out)) { "Image compression failed" }
             }
             fbFile.absolutePath
         }
@@ -1021,12 +1077,9 @@ object ProjectStorageManager {
             }
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(srcFile).use { inp -> inp.copyTo(out) }
+                publish(resolver,uri) { out ->
+                    FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
                 }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
                 return "Pictures/SketchBookOSS/$fileName"
             }
         }
@@ -1035,7 +1088,7 @@ object ProjectStorageManager {
         val outFile = File(pubPic, fileName)
         return try {
             FileInputStream(srcFile).use { inp ->
-                FileOutputStream(outFile).use { out -> inp.copyTo(out) }
+                FileOutputStream(outFile).use { out -> inp.copyTo(out,131072) }
             }
             outFile.absolutePath
         } catch (_: Exception) {
@@ -1043,7 +1096,7 @@ object ProjectStorageManager {
             if (!fbDir.exists()) fbDir.mkdirs()
             val fbFile = File(fbDir, fileName)
             FileInputStream(srcFile).use { inp ->
-                FileOutputStream(fbFile).use { out -> inp.copyTo(out) }
+                FileOutputStream(fbFile).use { out -> inp.copyTo(out,131072) }
             }
             fbFile.absolutePath
         }
@@ -1060,12 +1113,9 @@ object ProjectStorageManager {
             }
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(srcFile).use { inp -> inp.copyTo(out) }
+                publish(resolver,uri) { out ->
+                    FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
                 }
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
                 return "Movies/SketchBookOSS/$fileName"
             }
         }
@@ -1074,7 +1124,7 @@ object ProjectStorageManager {
         val outFile = File(pubMov, fileName)
         return try {
             FileInputStream(srcFile).use { inp ->
-                FileOutputStream(outFile).use { out -> inp.copyTo(out) }
+                FileOutputStream(outFile).use { out -> inp.copyTo(out,131072) }
             }
             outFile.absolutePath
         } catch (_: Exception) {
@@ -1082,7 +1132,7 @@ object ProjectStorageManager {
             if (!fbDir.exists()) fbDir.mkdirs()
             val fbFile = File(fbDir, fileName)
             FileInputStream(srcFile).use { inp ->
-                FileOutputStream(fbFile).use { out -> inp.copyTo(out) }
+                FileOutputStream(fbFile).use { out -> inp.copyTo(out,131072) }
             }
             fbFile.absolutePath
         }

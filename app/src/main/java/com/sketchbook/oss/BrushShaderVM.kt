@@ -42,7 +42,9 @@ data class LivePhysicsAgent(
     val lit: Float,
     val alpha: Float,
     val isErase: Boolean
-)
+) {
+    val rgb = ColorStudioState.hslToColor((hue%360f+360f)%360f,sat.coerceIn(0f,1f),lit.coerceIn(0f,1f)) and 0xffffff
+}
 
 class GpuShapeBatcher(maxVertices: Int = 65536) {
     companion object {
@@ -225,6 +227,12 @@ class GpuShapeBatcher(maxVertices: Int = 65536) {
 }
 
 class BrushShaderVM {
+    internal var history: TileHistory? = null
+    private var head = 0
+    private fun physical(index: Int) = if (head == 0) index else (index + head) % 180
+    private var lastSource: String? = null
+    private var lastProgram: CompiledProgram? = null
+    internal val motion by lazy(LazyThreadSafetyMode.NONE) { MotionEngine(this) }
     companion object {
         const val REG_X = 0; const val REG_Y = 1; const val REG_R = 2; const val REG_P = 3
         const val REG_V = 4; const val REG_I = 5; const val REG_T = 6; const val REG_ANG = 7
@@ -233,8 +241,8 @@ class BrushShaderVM {
         const val REG_A = 16; const val REG_PI = 17; const val REG_HCOUNT = 18
         const val FIRST_USER_REG = 19
         const val FIRST_TEMP_REG = 84
-        const val CONST_BASE_REG = 360
-        const val MAX_REGS = 512
+        const val CONST_BASE_REG = 3072
+        const val MAX_REGS = 4096
 
         const val BC_MOV = 1; const val BC_NEG = 2; const val BC_ADD = 3; const val BC_SUB = 4
         const val BC_MUL = 5; const val BC_DIV = 6; const val BC_MOD = 7; const val BC_LT = 8
@@ -339,6 +347,8 @@ class BrushShaderVM {
     fun beginStroke(expectedNodes: Int, program: CompiledProgram? = null) {
         memory.fill(0f)
         primHistCount = 0
+        head = 0
+        regs.fill(0f, FIRST_USER_REG, FIRST_TEMP_REG)
         lineBatchCount = 0
         if (expectedNodes > primHistX.size) {
             val newCap = max(expectedNodes + 64, primHistX.size * 2)
@@ -370,7 +380,8 @@ class BrushShaderVM {
         canvas: Canvas, strokePaint: Paint, dstOutXfer: PorterDuffXfermode,
         x1: Float, y1: Float, x2: Float, y2: Float, width: Float, argb: Int, isErase: Boolean
     ) {
-        if (lineBatchCount > 0 && (lineBatchColor != argb || abs(lineBatchWidth - width) > 0.05f || lineBatchErase != isErase)) {
+        history?.line(x1,y1,x2,y2,width)
+        if (lineBatchCount > 0 && (lineBatchColor != argb || lineBatchWidth != width || lineBatchErase != isErase)) {
             flushCanvasBatch(canvas, strokePaint, dstOutXfer)
         }
         if (lineBatchCount + 4 > lineBatchPts.size) {
@@ -399,14 +410,21 @@ class BrushShaderVM {
     }
 
     fun getCompiledProgram(code: String): CompiledProgram {
-        return sharedCompiledCache.getOrPut(code) {
+        if (code === lastSource) return checkNotNull(lastProgram)
+        if (sharedCompiledCache.size >= 128 && !sharedCompiledCache.containsKey(code)) sharedCompiledCache.clear()
+        val result = sharedCompiledCache.getOrPut(code) {
             try {
                 val ast = Parser(tokenize(code)).parseProgram()
                 BytecodeCompiler().compile(ast)
+            } catch (_: StackOverflowError) {
+                CompiledProgram(LongArray(0), FloatArray(0))
             } catch (_: Exception) {
                 CompiledProgram(LongArray(0), FloatArray(0))
             }
         }
+        lastSource=code
+        lastProgram=result
+        return result
     }
 
     private fun hash2D(ix: Int, iy: Int): Float {
@@ -432,26 +450,17 @@ class BrushShaderVM {
         tx: Float, ty: Float, tangentDeg: Float, radius: Float, pressure: Float,
         speed: Float, dabIndex: Int, timeSec: Float, baseHue: Float, baseSat: Float,
         baseLit: Float, baseAlpha: Float, isErase: Boolean, deterministicRandom: Boolean,
-        historyPts: MutableList<PointF>, historyRadii: MutableList<Float>,
         canvasBitmap: Bitmap?, activeAgentsOut: MutableList<LivePhysicsAgent>?,
         fillPaint: Paint, strokePaint: Paint, dstOutXfer: PorterDuffXfermode
     ) {
         val program = getCompiledProgram(code)
         if (program.bytecode.isEmpty()) return
-        if (program.consts.isNotEmpty()) {
-            System.arraycopy(program.consts, 0, regs, CONST_BASE_REG, program.consts.size)
+        if (dabIndex == 0) beginStroke(180,program)
+        if (primHistCount < 180) pushHistoryNode(x,y,radius)
+        else {
+            primHistX[head]=x;primHistY[head]=y;primHistR[head]=radius
+            head=(head+1)%180
         }
-        val hSize = historyPts.size
-        if (hSize > primHistX.size) {
-            val newCap = max(hSize + 64, primHistX.size * 2)
-            primHistX = FloatArray(newCap); primHistY = FloatArray(newCap); primHistR = FloatArray(newCap)
-        }
-        for (k in 0 until hSize) {
-            val pt = historyPts[k]
-            primHistX[k] = pt.x; primHistY[k] = pt.y
-            primHistR[k] = if (k < historyRadii.size) historyRadii[k] else radius
-        }
-        primHistCount = hSize
         lineBatchCount = 0
         executeCompiledNode(
             program = program, canvas = canvas, gpuBatcher = null,
@@ -460,7 +469,7 @@ class BrushShaderVM {
             speed = speed, dabIndex = dabIndex, timeSec = timeSec,
             baseHue = baseHue, baseSat = baseSat, baseLit = baseLit, baseAlpha = baseAlpha,
             isErase = isErase, deterministicRandom = deterministicRandom,
-            syncHistoryPts = historyPts, canvasBitmap = canvasBitmap,
+            syncHistoryPts = null, canvasBitmap = canvasBitmap,
             activeAgentsOut = activeAgentsOut, fillPaint = fillPaint,
             strokePaint = strokePaint, dstOutXfer = dstOutXfer
         )
@@ -578,12 +587,12 @@ class BrushShaderVM {
                 BC_HX -> {
                     val lag = regs[s1].toInt().coerceAtLeast(1)
                     val idx = (primHistCount - 1 - lag).coerceIn(0, max(0, primHistCount - 1))
-                    regs[dst] = if (primHistCount > 0) primHistX[idx] else curX
+                    regs[dst] = if (primHistCount > 0) primHistX[physical(idx)] else curX
                 }
                 BC_HY -> {
                     val lag = regs[s1].toInt().coerceAtLeast(1)
                     val idx = (primHistCount - 1 - lag).coerceIn(0, max(0, primHistCount - 1))
-                    regs[dst] = if (primHistCount > 0) primHistY[idx] else curY
+                    regs[dst] = if (primHistCount > 0) primHistY[physical(idx)] else curY
                 }
                 BC_PICK_H -> regs[dst] = sampleCanvasHslA(regs[s1], regs[s2], 0)
                 BC_PICK_S -> regs[dst] = sampleCanvasHslA(regs[s1], regs[s2], 1)
@@ -602,14 +611,14 @@ class BrushShaderVM {
                         if (aIdx < aLen) cmdArgs[aIdx++] = regs[((pack ushr 12).toInt() and 0xFFF)]
                         if (aIdx < aLen) cmdArgs[aIdx++] = regs[(pack.toInt() and 0xFFF)]
                     }
-                    fun arg(i: Int, def: Float = 0f): Float = if (i < aLen) cmdArgs[i] else def
+                    fun arg(i: Int, def: Float = 0f): Float = if (i < aLen && cmdArgs[i].isFinite()) cmdArgs[i] else def
                     when (op) {
                         BC_CMD_SET_POS -> {
                             curX = x + arg(0); curY = y + arg(1)
                             regs[REG_X] = curX; regs[REG_Y] = curY
                             if (primHistCount > 0) {
-                                primHistX[primHistCount - 1] = curX
-                                primHistY[primHistCount - 1] = curY
+                                primHistX[physical(primHistCount - 1)] = curX
+                                primHistY[physical(primHistCount - 1)] = curY
                             }
                             if (syncHistoryPts != null && syncHistoryPts.isNotEmpty()) {
                                 syncHistoryPts[syncHistoryPts.lastIndex].set(curX, curY)
@@ -624,6 +633,7 @@ class BrushShaderVM {
                             if (gpuBatcher != null) {
                                 gpuBatcher.addCircle(cx, cy, cr, col, al, feather)
                             } else if (canvas != null) {
+                                history?.disc(cx,cy,cr)
                                 if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                 fillPaint.xfermode = xfer; fillPaint.shader = null
                                 val rgb = col and 0xFFFFFF
@@ -658,6 +668,7 @@ class BrushShaderVM {
                             if (gpuBatcher != null) {
                                 gpuBatcher.addOval(cx, cy, rx, ry, rot, col, al, feather)
                             } else if (canvas != null) {
+                                history?.disc(cx,cy,max(rx,ry))
                                 if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                 fillPaint.xfermode = xfer; fillPaint.shader = null
                                 val rgb = col and 0xFFFFFF
@@ -691,7 +702,7 @@ class BrushShaderVM {
                             val lag = arg(0, 1f).toInt().coerceAtLeast(1)
                             if (primHistCount > lag) {
                                 val pIdx = (primHistCount - 1 - lag).coerceIn(0, primHistCount - 1)
-                                val x1 = primHistX[pIdx] + arg(1); val y1 = primHistY[pIdx] + arg(2)
+                                val x1 = primHistX[physical(pIdx)] + arg(1); val y1 = primHistY[physical(pIdx)] + arg(2)
                                 val x2 = curX + arg(3); val y2 = curY + arg(4)
                                 val w = max(0.8f, arg(5, 2f))
                                 val col = resolveColor(arg(6, baseHue), arg(7, baseSat), arg(8, baseLit))
@@ -707,7 +718,7 @@ class BrushShaderVM {
                             val lag = arg(0, 1f).toInt().coerceAtLeast(1)
                             if (primHistCount > lag) {
                                 val pIdx = (primHistCount - 1 - lag).coerceIn(0, primHistCount - 1)
-                                val prevX = primHistX[pIdx]; val prevY = primHistY[pIdx]; val prevR = primHistR[pIdx]
+                                val prevX = primHistX[physical(pIdx)]; val prevY = primHistY[physical(pIdx)]; val prevR = primHistR[physical(pIdx)]
                                 val wScale = arg(1, 1f); val offScale = arg(2, 0f)
                                 val col = resolveColor(arg(3, baseHue), arg(4, baseSat), arg(5, baseLit))
                                 val al = (arg(6, baseAlpha).coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(1, 255)
@@ -721,7 +732,8 @@ class BrushShaderVM {
                                 if (gpuBatcher != null) {
                                     gpuBatcher.addQuad(x0, y0, x1, y1, x2, y2, x3, y3, col, al)
                                 } else if (canvas != null) {
-                                    if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
+                                    history?.touch(min(min(x0,x1),min(x2,x3)),min(min(y0,y1),min(y2,y3)),max(max(x0,x1),max(x2,x3)),max(max(y0,y1),max(y2,y3)))
+                                if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                     reusablePath.rewind()
                                     reusablePath.moveTo(x0, y0); reusablePath.lineTo(x1, y1)
                                     reusablePath.lineTo(x2, y2); reusablePath.lineTo(x3, y3); reusablePath.close()
@@ -742,6 +754,7 @@ class BrushShaderVM {
                             if (gpuBatcher != null) {
                                 gpuBatcher.addPoly(sides, cx, cy, pr, rotRad, col, al, isFill, max(1.2f, radius * 0.12f))
                             } else if (canvas != null) {
+                                history?.disc(cx,cy,pr+max(1.2f,radius*.12f))
                                 if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                 reusablePath.rewind()
                                 val stepAng = 6.2831855f / sides
@@ -770,6 +783,7 @@ class BrushShaderVM {
                             if (gpuBatcher != null) {
                                 gpuBatcher.addArc(cx, cy, ar, sDeg, swDeg, w, col, al)
                             } else if (canvas != null) {
+                                history?.disc(cx,cy,ar+w)
                                 if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                 strokePaint.xfermode = xfer; strokePaint.strokeWidth = w
                                 strokePaint.color = (al shl 24) or (col and 0xFFFFFF)
@@ -813,7 +827,7 @@ class BrushShaderVM {
             val existing = constMap[bits]
             if (existing != null) return existing
             val idx = constPool.size
-            if (CONST_BASE_REG + idx >= MAX_REGS) return CONST_BASE_REG + (idx % 32)
+            require(CONST_BASE_REG + idx < MAX_REGS)
             constPool.add(v)
             val reg = CONST_BASE_REG + idx
             constMap[bits] = reg
@@ -822,7 +836,8 @@ class BrushShaderVM {
 
         private fun allocTempReg(): Int {
             val r = nextTempReg
-            if (nextTempReg < CONST_BASE_REG - 1) nextTempReg++ else nextTempReg = FIRST_TEMP_REG
+            require(nextTempReg < CONST_BASE_REG)
+            nextTempReg++
             return r
         }
 
@@ -902,6 +917,7 @@ class BrushShaderVM {
 
         fun compile(stmts: List<Stmt>): CompiledProgram {
             emitBlock(stmts)
+            require(code.size <= 4095)
             return CompiledProgram(code.toLongArray(), constPool.toFloatArray())
         }
 
@@ -910,6 +926,7 @@ class BrushShaderVM {
         }
 
         private fun emitStmt(st: Stmt) {
+            require(code.size < 4080)
             when (st) {
                 is Stmt.AssignReg -> {
                     val srcReg = emitExpr(st.expr)
@@ -969,7 +986,7 @@ class BrushShaderVM {
                     if (st.cmdOp == BC_CMD_SET_POS) {
                         invalidateCseForReg(REG_X); invalidateCseForReg(REG_Y)
                     }
-                    val aLen = argRegs.size
+                    val aLen = min(16,argRegs.size)
                     code.add(packInsn(st.cmdOp, aLen))
                     var i = 0
                     while (i < aLen) {
@@ -998,13 +1015,11 @@ class BrushShaderVM {
                 val cached = cseTable[cseKey]
                 if (cached != null) return cached
                 val dst = allocTempReg()
-                invalidateCseForReg(dst)
                 code.add(packInsn(op, dst, s1, s2, s3))
                 cseTable[cseKey] = dst
                 return dst
             } else {
                 val dst = allocTempReg()
-                invalidateCseForReg(dst)
                 code.add(packInsn(op, dst, s1, s2, s3))
                 return dst
             }
@@ -1020,7 +1035,7 @@ class BrushShaderVM {
                     val s1 = if (e.a0 != null) emitExpr(e.a0) else 0
                     val s2 = if (e.a1 != null) emitExpr(e.a1) else 0
                     val s3 = if (e.a2 != null) emitExpr(e.a2) else 0
-                    val isPure = e.bcOp != BC_RAND && e.bcOp != BC_SRND && e.bcOp != BC_MEM_LOAD
+                    val isPure = e.bcOp !in BC_PICK_H..BC_PICK_A && e.bcOp != BC_RAND && e.bcOp != BC_SRND && e.bcOp != BC_MEM_LOAD
                     emitPureOp(e.bcOp, s1, s2, s3, canCse = isPure)
                 }
             }

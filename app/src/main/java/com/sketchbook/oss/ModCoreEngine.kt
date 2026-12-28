@@ -45,6 +45,16 @@ data class ModUiPalette(
 
 class ModCoreEngine(private val context: Context, private val onStateChanged: () -> Unit) {
 
+    private val activeByType = HashMap<String,List<ModFunctionSpec>>()
+    private var palette: ModUiPalette? = null
+    private var animated = false
+    private fun updateIndex() {
+        activeByType.clear()
+        palette = null
+        animated = bundles.any { it.enabled && it.functions.any { f -> f.type.startsWith("ui_anim_") } }
+        onStateChanged()
+    }
+
     private val prefs = context.getSharedPreferences("sketchbook_mod_core_v6", Context.MODE_PRIVATE)
     val bundles = mutableListOf<ModFeatureBundle>()
     var activeScriptSource: String = ""
@@ -127,7 +137,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
             }
             val totalFns = bundles.fold(0) { acc, item -> acc + item.functions.size }
             lastStatusMessage = "Active: ${bundles.size} bundles ($totalFns core functions)"
-            onStateChanged()
+            updateIndex()
             return true
         } catch (e: Exception) {
             lastStatusMessage = "Script Parse Error: ${e.message}"
@@ -249,7 +259,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
         b.enabled = !b.enabled
         prefs.edit().putBoolean("bundle_toggle_${b.id}", b.enabled).apply()
         lastStatusMessage = "${b.title}: ${if (b.enabled) "ON" else "OFF"}"
-        onStateChanged()
+        updateIndex()
     }
 
     fun resetToDefaultScript() {
@@ -258,6 +268,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
     }
 
     fun getActiveFunctions(type: String): List<ModFunctionSpec> {
+        activeByType[type]?.let { return it }
         val list = mutableListOf<ModFunctionSpec>()
         for (b in bundles) {
             if (b.enabled) {
@@ -268,19 +279,11 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
                 }
             }
         }
+        activeByType[type]=list
         return list
     }
 
-    fun hasActiveAnimations(): Boolean {
-        for (b in bundles) {
-            if (b.enabled) {
-                for (fn in b.functions) {
-                    if (fn.type.startsWith("ui_anim_")) return true
-                }
-            }
-        }
-        return false
-    }
+    fun hasActiveAnimations() = animated
 
     fun getInjectedModBrushes(): List<SketchBrushItem> {
         val out = mutableListOf<SketchBrushItem>()
@@ -325,6 +328,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
     }
 
     fun resolveUiPalette(): ModUiPalette {
+        palette?.let { return it }
         var pal = ModUiPalette()
         for (fn in getActiveFunctions("ui_theme")) {
             val p = fn.params
@@ -346,6 +350,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
         for (fn in getActiveFunctions("paper_tint")) {
             pal = pal.copy(paperTint = parseHexOrDefault(fn.params["color"], pal.paperTint))
         }
+        palette=pal
         return pal
     }
 

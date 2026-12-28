@@ -30,6 +30,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.pow
 import kotlin.random.Random
 
 enum class InlineEditField {
@@ -133,7 +134,14 @@ class SketchWorkspaceView(
     private var prevCanvasPt = PointF()
     private var smoothX = 0f
     private var smoothY = 0f
-    private var lastStrokeSpeed = 0f
+    private var lastSampleTime = 0L
+    private var lastPressure = 0f
+    private val inputXY = FloatArray(2)
+    private val smoothPoint = PointF()
+    private val mappedPoint = PointF()
+    private val brushSampler = StrokeSampler()
+    private val carry = IntArray(1)
+    private val agentErase = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
     private var smudgeCarryColor: Int = Color.WHITE
 
     
@@ -145,19 +153,20 @@ class SketchWorkspaceView(
         val now = System.nanoTime()
         val dt = ((now - lastAgentTickNano) / 1_000_000_000.0f).coerceIn(0.004f, 0.05f)
         lastAgentTickNano = now
-        if (liveAgents.isEmpty()) return
+        if (liveAgents.isEmpty() || isSavingInProgress) return
+        val drag = .985f.pow(dt*60f)
 
         val bmp = project.ensureCanvasBitmap()
-        val c = Canvas(bmp)
-        val dstOut = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-        val iter = liveAgents.iterator()
-        while (iter.hasNext()) {
-            val ag = iter.next()
+        val c = project.raster()
+        val dstOut = agentErase
+        var keep = 0
+        for (index in liveAgents.indices) {
+            val ag = liveAgents[index]
             ag.remainingSec -= dt
             if (ag.remainingSec <= 0f || ag.x !in 0f..bmp.width.toFloat() || ag.y !in 0f..bmp.height.toFloat()) {
-                iter.remove()
                 continue
             }
+            liveAgents[keep++] = ag
             val lifeRatio = (ag.remainingSec / ag.totalSec).coerceIn(0f, 1f)
             val prevX = ag.x
             val prevY = ag.y
@@ -168,23 +177,25 @@ class SketchWorkspaceView(
                 ag.vy += sin(nAng) * ag.curlStrength * dt
             }
             ag.vy += ag.gravity * dt
-            ag.vx *= 0.985f
-            ag.vy *= 0.985f
+            ag.vx *= drag
+            ag.vy *= drag
             ag.x += ag.vx * dt
             ag.y += ag.vy * dt
 
             val curR = (ag.radius * (0.25f + 0.75f * lifeRatio)).coerceAtLeast(0.8f)
             val curA = (ag.alpha * lifeRatio * 220f).roundToInt().coerceIn(2, 255)
-            val col = ColorStudioState.hslToColor(((ag.hue % 360f) + 360f) % 360f, ag.sat.coerceIn(0f, 1f), ag.lit.coerceIn(0f, 1f))
+            project.history.line(prevX,prevY,ag.x,ag.y,curR)
+            project.isDirty = true
 
             strokePaint.xfermode = if (ag.isErase) dstOut else null
             strokePaint.style = Paint.Style.STROKE
             strokePaint.strokeWidth = curR * 2f
-            strokePaint.color = if (ag.isErase) Color.argb(curA, 0, 0, 0) else Color.argb(curA, Color.red(col), Color.green(col), Color.blue(col))
+            strokePaint.color = (curA shl 24) or ag.rgb
             c.drawLine(prevX, prevY, ag.x, ag.y, strokePaint)
             strokePaint.style = Paint.Style.FILL
             strokePaint.xfermode = null
         }
+        while(liveAgents.size > keep) liveAgents.removeAt(liveAgents.lastIndex)
     }
 
     private val procHistoryPts = mutableListOf<PointF>()
@@ -217,6 +228,7 @@ class SketchWorkspaceView(
     private val clearXfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     private val multiplyXfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
     private val addXfermode = PorterDuffXfermode(PorterDuff.Mode.ADD)
+    private val viewportRaster = ViewportRaster()
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     private var statusBannerText: String? = null
@@ -237,7 +249,7 @@ class SketchWorkspaceView(
     private var presetRowHeightPx = 1f
 
     init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
+        // Draw into the accelerated window directly. No extra full-screen layer on every tick.
         val last = ProjectStorageManager.loadLastDimensions(context, hwScreenSize.first, hwScreenSize.second)
         customWidthInput = last.first
         customHeightInput = last.second
@@ -355,7 +367,7 @@ class SketchWorkspaceView(
         viewMatrix.postScale(baseDrawW / bmp.width.toFloat(), baseDrawH / bmp.height.toFloat())
         viewMatrix.postTranslate(baseLeft, baseTop)
         viewMatrix.postConcat(userTransformMatrix)
-        viewMatrix.invert(inverseViewMatrix)
+        if(!viewMatrix.invert(inverseViewMatrix)) { resetCanvasTransform(); return }
 
         canvas.save()
         canvas.clipRect(0f, topBarH, w, h)
@@ -366,9 +378,13 @@ class SketchWorkspaceView(
         bgPaint.style = Paint.Style.FILL
         bgPaint.color = pal.paperTint
         canvas.drawRect(0.5f, 0.5f, bmp.width - 0.5f, bmp.height - 0.5f, bgPaint)
-        canvas.drawBitmap(bmp, 0f, 0f, bitmapPaint)
         stepAndPaintLivePhysicsAgents()
-        renderTemporalAnimatedStrokes(canvas, timeSec)
+        viewportRaster.draw(canvas,bmp,bitmapPaint,viewMatrix,inverseViewMatrix,width,height)
+        if(project.temporalStrokes.isNotEmpty()) {
+            android.os.Trace.beginSection("SketchBook.motion")
+            try { renderTemporalAnimatedStrokes(canvas,timeSec) }
+            finally { android.os.Trace.endSection() }
+        }
 
         modEngine.renderCanvasOverlays(canvas, bmpRect, project)
         canvas.restore()
@@ -437,7 +453,6 @@ class SketchWorkspaceView(
         }
 
         if (modEngine.hasActiveAnimations() || project.temporalStrokes.isNotEmpty() || liveAgents.isNotEmpty()) {
-            lastAgentTickNano = System.nanoTime()
             postInvalidateOnAnimation()
         }
     }
@@ -1625,6 +1640,7 @@ class SketchWorkspaceView(
         // 2-Finger Pinch Zoom, Pan & Rotation
         if (event.pointerCount >= 2 && popupState == TopPopupState.NONE) {
             abortPresetLongPress()
+            activeTemporalStroke = null
             pendingStrokeSamples.clear()
             isDrawingStroke = false
             strokeCommittedToBitmap = false
@@ -1680,7 +1696,7 @@ class SketchWorkspaceView(
                 touchDownY = y
                 lastTouchY = y
                 maxPointersInGesture = 1
-                gestureDownTimeMs = System.currentTimeMillis()
+                gestureDownTimeMs = event.eventTime
                 isScrollingPresets = false
                 isScrollingMods = false
                 isDraggingPreset = false
@@ -1697,14 +1713,15 @@ class SketchWorkspaceView(
                     smoothY = cPt.y
                     lastCanvasPt.set(cPt.x, cPt.y)
                     prevCanvasPt.set(cPt.x, cPt.y)
-                    lastStrokeSpeed = 0f
+                    lastSampleTime = event.eventTime
+                    lastPressure = samplePressure(event,-1)
                     val brushMargin = brushAndColorModal.selectedBrush().size * 0.65f + 4f
                     if (isPointNearCanvas(cPt, bmp, brushMargin)) {
                         val sxInt = cPt.x.toInt().coerceIn(0, bmp.width - 1)
                         val syInt = cPt.y.toInt().coerceIn(0, bmp.height - 1)
                         val under = bmp.getPixel(sxInt, syInt)
                         smudgeCarryColor = if (Color.alpha(under) < 15) modEngine.resolveUiPalette().paperTint else under
-                        pendingStrokeSamples.add(QueuedStrokeSample(PointF(cPt.x, cPt.y), event.pressure))
+                        pendingStrokeSamples.add(QueuedStrokeSample(PointF(cPt.x, cPt.y), lastPressure))
                     }
                     return true
                 }
@@ -1744,48 +1761,13 @@ class SketchWorkspaceView(
                     smoothY = startPt.y
                     lastCanvasPt.set(startPt.x, startPt.y)
                     prevCanvasPt.set(startPt.x, startPt.y)
-                    lastStrokeSpeed = 0f
+                    lastSampleTime = event.eventTime
+                    lastPressure = samplePressure(event,-1)
                 }
 
                 if (isDrawingStroke && maxPointersInGesture == 1) {
-                    val rawPt = screenToCanvasPoint(x, y)
-                    val bmp = project.ensureCanvasBitmap()
-                    val brushMargin = brushAndColorModal.selectedBrush().size * 0.65f + 4f
-
-                    if (!strokeCommittedToBitmap && pendingStrokeSamples.isEmpty()) {
-                        if (!doesSegmentTouchCanvas(lastCanvasPt, rawPt, bmp, brushMargin)) {
-                            smoothX = rawPt.x
-                            smoothY = rawPt.y
-                            prevCanvasPt.set(lastCanvasPt)
-                            lastCanvasPt.set(rawPt)
-                            return true
-                        }
-                        val sxInt = rawPt.x.toInt().coerceIn(0, bmp.width - 1)
-                        val syInt = rawPt.y.toInt().coerceIn(0, bmp.height - 1)
-                        val under = bmp.getPixel(sxInt, syInt)
-                        smudgeCarryColor = if (Color.alpha(under) < 15) modEngine.resolveUiPalette().paperTint else under
-                        smoothX = rawPt.x
-                        smoothY = rawPt.y
-                        pendingStrokeSamples.add(QueuedStrokeSample(PointF(lastCanvasPt.x, lastCanvasPt.y), event.pressure))
-                        pendingStrokeSamples.add(QueuedStrokeSample(PointF(rawPt.x, rawPt.y), event.pressure))
-                    } else {
-                        smoothX += (rawPt.x - smoothX) * 0.55f
-                        smoothY += (rawPt.y - smoothY) * 0.55f
-                    }
-                    val curPt = PointF(smoothX, smoothY)
-
-                    val elapsed = System.currentTimeMillis() - gestureDownTimeMs
-                    if (!strokeCommittedToBitmap) {
-                        if (elapsed < 42L) {
-                            pendingStrokeSamples.add(QueuedStrokeSample(curPt, event.pressure))
-                            return true
-                        }
-                        commitPendingStrokeSamples()
-                    }
-
-                    stampSelectedBrushSegment(prevCanvasPt, lastCanvasPt, curPt, event.pressure)
-                    prevCanvasPt.set(lastCanvasPt)
-                    lastCanvasPt.set(curPt)
+                    for(i in 0 until event.historySize) acceptSample(event,i)
+                    acceptSample(event,-1)
                     invalidate()
                     return true
                 }
@@ -1829,8 +1811,16 @@ class SketchWorkspaceView(
             MotionEvent.ACTION_UP -> {
                 abortPresetLongPress()
                 if (isDrawingStroke) {
+                    if (maxPointersInGesture==1) {
+                        for(i in 0 until event.historySize) acceptSample(event,i)
+                        acceptSample(event,-1,true)
+                    }
                     if (maxPointersInGesture == 1 && !strokeCommittedToBitmap && pendingStrokeSamples.isNotEmpty()) {
                         commitPendingStrokeSamples()
+                    }
+                    if(strokeCommittedToBitmap) {
+                        stampSelectedBrushSegment(prevCanvasPt,lastCanvasPt,lastCanvasPt,lastPressure)
+                        if(project.history.lost) showBanner("Insufficient memory for undo")
                     }
                     val ts = activeTemporalStroke
                     if (ts != null && ts.nodes.size == 1) {
@@ -1865,6 +1855,7 @@ class SketchWorkspaceView(
 
             MotionEvent.ACTION_CANCEL -> {
                 abortPresetLongPress()
+                activeTemporalStroke = null
                 pendingStrokeSamples.clear()
                 isDrawingStroke = false
                 strokeCommittedToBitmap = false
@@ -1879,6 +1870,49 @@ class SketchWorkspaceView(
         return super.onTouchEvent(event)
     }
 
+    private fun samplePressure(e: MotionEvent,i:Int):Float {
+        val raw = if(i<0) e.pressure else e.getHistoricalPressure(i)
+        return if(raw==1f && e.getToolType(0)==MotionEvent.TOOL_TYPE_FINGER) 0f else raw
+    }
+
+    private fun acceptSample(e:MotionEvent,i:Int,finish:Boolean=false) {
+        val at=if(i<0) e.eventTime else e.getHistoricalEventTime(i)
+        if(at<lastSampleTime) return
+        inputXY[0]=if(i<0) e.x else e.getHistoricalX(i)
+        inputXY[1]=if(i<0) e.y else e.getHistoricalY(i)
+        inverseViewMatrix.mapPoints(inputXY)
+        val x=inputXY[0];val y=inputXY[1]
+        if(!x.isFinite() || !y.isFinite()) return
+        val dt=(at-lastSampleTime).coerceIn(1,80)
+        lastSampleTime=at
+        if(!finish) lastPressure=samplePressure(e,i)
+        if(!strokeCommittedToBitmap && pendingStrokeSamples.isEmpty()) {
+            val bmp=project.ensureCanvasBitmap()
+            mappedPoint.set(x,y)
+            if(!doesSegmentTouchCanvas(lastCanvasPt,mappedPoint,bmp,brushAndColorModal.selectedBrush().size*.65f+4f)) {
+                smoothX=x; smoothY=y;prevCanvasPt.set(lastCanvasPt);lastCanvasPt.set(x,y)
+                return
+            }
+            val col=bmp.getPixel(x.toInt().coerceIn(0,bmp.width-1),y.toInt().coerceIn(0,bmp.height-1))
+            smudgeCarryColor=if(Color.alpha(col)<15) modEngine.resolveUiPalette().paperTint else col
+            pendingStrokeSamples.add(QueuedStrokeSample(PointF(lastCanvasPt.x,lastCanvasPt.y),lastPressure))
+        }
+        // A constant time response, independent of Android's batching and display refresh.
+        val weight=if(finish) 1f else 1f-kotlin.math.exp(-dt/9.5f)
+        smoothX+=(x-smoothX)*weight; smoothY+=(y-smoothY)*weight
+        smoothPoint.set(smoothX,smoothY)
+        if(!strokeCommittedToBitmap) {
+            val prev=pendingStrokeSamples.last().pt
+            if(prev.x!=smoothX || prev.y!=smoothY)
+                pendingStrokeSamples.add(QueuedStrokeSample(PointF(smoothX,smoothY),lastPressure))
+            if(at-gestureDownTimeMs>=42L || e.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS) commitPendingStrokeSamples()
+            return
+        }
+        if(smoothX==lastCanvasPt.x && smoothY==lastCanvasPt.y) return
+        stampSelectedBrushSegment(prevCanvasPt,lastCanvasPt,smoothPoint,lastPressure)
+        prevCanvasPt.set(lastCanvasPt);lastCanvasPt.set(smoothPoint)
+    }
+
     private fun commitPendingStrokeSamples() {
         if (strokeCommittedToBitmap || pendingStrokeSamples.isEmpty()) return
         strokeCommittedToBitmap = true
@@ -1889,7 +1923,9 @@ class SketchWorkspaceView(
         }
 
         procHistoryPts.clear()
-        strokeCarryDist = 0f
+        dabCounter = 0
+        brushSampler.reset(pendingStrokeSamples.first().pressure)
+        carry[0] = smudgeCarryColor
         val activeBrush = brushAndColorModal.selectedBrush()
         if ((activeBrush.modMode == "time_animated" || activeBrush.modMode == "vm_anim") && !brushAndColorModal.colorState.isColorlessEraser) {
             val spd = activeBrush.modParams["speed"]?.toFloatOrNull() ?: 3.8f
@@ -1942,131 +1978,31 @@ class SketchWorkspaceView(
      * Multi-Type SOTA Brush Dab Renderer supporting Standard, Marker, Smudge, Glow & Eraser,
      * plus Basic (Size, Opacity) and Advanced (Pressure, Stamp, Nib, Randomness) parameters.
      */
-    private var strokeCarryDist: Float = 0f
-    private var dabCounter: Int = 0
+    private var dabCounter = 0
+    private val emitDab = StrokeSampler.Sink(::stampDab)
 
-    private fun stampSelectedBrushSegment(p0: PointF, p1: PointF, p2: PointF, rawPressure: Float) {
-        val bmp = project.ensureCanvasBitmap()
-        val c = Canvas(bmp)
-        val brush = brushAndColorModal.selectedBrush()
-        val colState = brushAndColorModal.colorState
+    private fun stampSelectedBrushSegment(p0: PointF,p1: PointF,p2: PointF,rawPressure: Float) {
+        brushSampler.segment((p0.x.toDouble()+p1.x)*.5,(p0.y.toDouble()+p1.y)*.5,
+            p1.x.toDouble(),p1.y.toDouble(),(p1.x.toDouble()+p2.x)*.5,(p1.y.toDouble()+p2.y)*.5,
+            rawPressure,brushAndColorModal.selectedBrush(),activeTemporalStroke!=null,emitDab)
+    }
 
-        val mid1X = (p0.x + p1.x) * 0.5f
-        val mid1Y = (p0.y + p1.y) * 0.5f
-        val mid2X = (p1.x + p2.x) * 0.5f
-        val mid2Y = (p1.y + p2.y) * 0.5f
-
-        val segDist = hypot(mid2X - mid1X, mid2Y - mid1Y)
-        lastStrokeSpeed = lastStrokeSpeed * 0.7f + segDist * 0.3f
-
-        val pNorm = if (rawPressure > 0.01f && rawPressure != 1.0f) {
-            rawPressure.coerceIn(0.08f, 1.0f)
+    private fun stampDab(x:Float,y:Float,tx:Float,ty:Float,p:Float) {
+        val brush=brushAndColorModal.selectedBrush()
+        val angle=Math.toDegrees(atan2(ty.toDouble(),tx.toDouble())).toFloat()
+        val ts=activeTemporalStroke
+        if(ts!=null) {
+            val factor=(brush.sizeLightPressure+(brush.sizeHeavyPressure-brush.sizeLightPressure)*p)*.01f
+            val r=max(1f,brush.size*.5f*factor.coerceIn(.1f,1.5f))
+            val alpha=(brush.opacity*2.55f).roundToInt().coerceIn(8,255)
+            val idx=ts.nodes.size
+            if(idx==1) ts.nodes[0]=ts.nodes[0].copy(nx=-ty,ny=tx,tx=tx,ty=ty,tangentDeg=angle)
+            ts.nodes.add(TemporalDabNode(x,y,-ty,tx,r,alpha,idx*.35f,tx,ty,angle,p,idx))
         } else {
-            (1f - (lastStrokeSpeed / 85f).coerceIn(0f, 0.55f))
-        }
-
-        val sizePressScale = (brush.sizeLightPressure + (brush.sizeHeavyPressure - brush.sizeLightPressure) * pNorm) / 100f
-        val curRadius = (brush.size * 0.5f * sizePressScale.coerceIn(0.10f, 1.5f)).coerceAtLeast(1.0f)
-        val isAnimBrush = (brush.modMode == "time_animated" || brush.modMode == "vm_anim") && !colState.isColorlessEraser
-        val minSpacingFloor = if (isAnimBrush) 4.5f else 1.0f
-        val stepSpacingPx = max(minSpacingFloor, curRadius * 2f * (brush.spacing / 100f).coerceIn(if (isAnimBrush) 0.10f else 0.03f, 2.5f))
-        val tangentDeg = Math.toDegrees(atan2((mid2Y - mid1Y).toDouble(), (mid2X - mid1X).toDouble())).toFloat()
-        val smudgeHolder = intArrayOf(smudgeCarryColor)
-
-        if (segDist < 0.001f && strokeCarryDist == 0f) {
-            if ((brush.modMode == "time_animated" || brush.modMode == "vm_anim") && !colState.isColorlessEraser) {
-                val ts = activeTemporalStroke
-                if (ts != null) {
-                    val dabAlpha = ((brush.opacity / 100f) * 255f).roundToInt().coerceIn(8, 255)
-                    ts.nodes.add(TemporalDabNode(mid1X, mid1Y, 0f, 1f, curRadius, dabAlpha, 0f, 1f, 0f, tangentDeg, pNorm, 0))
-                }
-            } else {
-                UnifiedBrushRenderer.livePhysicsAgents = liveAgents
-                UnifiedBrushRenderer.renderSingleDab(
-                    canvas = c,
-                    brush = brush,
-                    x = mid1X,
-                    y = mid1Y,
-                    tangentDeg = tangentDeg,
-                    pressureNorm = pNorm,
-                    baseColor = colState.currentColor,
-                    isTransparentColor = colState.isColorlessEraser,
-                    dabIndex = dabCounter++,
-                    deterministicRandom = false,
-                    procHistory = procHistoryPts,
-                    smudgeBitmap = bmp,
-                    smudgeCarryColorHolder = smudgeHolder
-                )
-                smudgeCarryColor = smudgeHolder[0]
-            }
-            strokeCarryDist = 0.001f
-            return
-        }
-
-        var distLeft = strokeCarryDist + segDist
-        if (distLeft >= stepSpacingPx && segDist > 0.0001f) {
-            var traveled = stepSpacingPx - strokeCarryDist
-            while (traveled <= segDist) {
-                val t = (traveled / segDist).coerceIn(0f, 1f)
-                val invT = 1f - t
-                val x = invT * invT * mid1X + 2f * invT * t * p1.x + t * t * mid2X
-                val y = invT * invT * mid1Y + 2f * invT * t * p1.y + t * t * mid2Y
-
-                if ((brush.modMode == "time_animated" || brush.modMode == "vm_anim") && !colState.isColorlessEraser) {
-                    val ts = activeTemporalStroke
-                    if (ts != null) {
-                        val dx = mid2X - mid1X
-                        val dy = mid2Y - mid1Y
-                        val len = hypot(dx, dy).coerceAtLeast(0.001f)
-                        val nx = -dy / len
-                        val ny = dx / len
-                        val tx = dx / len
-                        val ty = dy / len
-                        if (ts.nodes.size == 1) {
-                            ts.nodes[0] = ts.nodes[0].copy(nx = nx, ny = ny, tx = tx, ty = ty, tangentDeg = tangentDeg)
-                        }
-                        val dabAlpha = ((brush.opacity / 100f) * 255f).roundToInt().coerceIn(8, 255)
-                        ts.nodes.add(
-                            TemporalDabNode(
-                                x = x,
-                                y = y,
-                                nx = nx,
-                                ny = ny,
-                                radius = curRadius,
-                                alpha = dabAlpha,
-                                phase = ts.nodes.size * 0.35f,
-                                tx = tx,
-                                ty = ty,
-                                tangentDeg = tangentDeg,
-                                pressure = pNorm,
-                                dabIndex = ts.nodes.size
-                            )
-                        )
-                    }
-                } else {
-                    UnifiedBrushRenderer.livePhysicsAgents = liveAgents
-                UnifiedBrushRenderer.renderSingleDab(
-                        canvas = c,
-                        brush = brush,
-                        x = x,
-                        y = y,
-                        tangentDeg = tangentDeg,
-                        pressureNorm = pNorm,
-                        baseColor = colState.currentColor,
-                        isTransparentColor = colState.isColorlessEraser,
-                        dabIndex = dabCounter++,
-                        deterministicRandom = false,
-                        procHistory = procHistoryPts,
-                        smudgeBitmap = bmp,
-                        smudgeCarryColorHolder = smudgeHolder
-                    )
-                    smudgeCarryColor = smudgeHolder[0]
-                }
-                traveled += stepSpacingPx
-            }
-            strokeCarryDist = segDist - (traveled - stepSpacingPx)
-        } else {
-            strokeCarryDist = distLeft
+            val state=brushAndColorModal.colorState
+            UnifiedBrushRenderer.livePhysicsAgents=liveAgents
+            UnifiedBrushRenderer.renderSingleDab(project.raster(),brush,x,y,angle,p,state.currentColor,
+                state.isColorlessEraser,dabCounter++,false,procHistoryPts,project.canvasBitmap,carry,project.history)
         }
     }
 
@@ -2110,11 +2046,11 @@ class SketchWorkspaceView(
             }
 
             "TOP_BTN_UNDO" -> {
-                if (project.undo()) invalidate()
+                if (project.undo()) {liveAgents.clear();invalidate()}
             }
 
             "TOP_BTN_REDO" -> {
-                if (project.redo()) invalidate()
+                if (project.redo()) {liveAgents.clear();invalidate()}
             }
 
             "TOP_BTN_BRUSH" -> {
@@ -2459,19 +2395,35 @@ class SketchWorkspaceView(
         }
     }
 
+    private fun installProject(candidate:SketchProjectState):Boolean {
+        if(isSavingInProgress || candidate.width !in 1..8192 || candidate.height !in 1..8192) {
+            showBanner("Canvas size unavailable")
+            return false
+        }
+        try { candidate.ensureCanvasBitmap() } catch (_:OutOfMemoryError) {
+            showBanner("Not enough memory for this canvas")
+            return false
+        }
+        liveAgents.clear()
+        activeTemporalStroke=null
+        viewportRaster.reset()
+        project.releaseAll()
+        project=candidate
+        return true
+    }
+
     private fun requestCreateNewProject(targetW: Int, targetH: Int) {
         popupState = TopPopupState.NONE
         invalidate()
         checkSaveOrDiscardIfDirty {
-            project.releaseAll()
-            project = SketchProjectState(
+            val candidate = SketchProjectState(
                 name = SketchProjectState.nextDefaultName(),
                 width = targetW,
                 height = targetH,
                 isDirty = false,
                 isSavedOnce = false
             )
-            project.ensureCanvasBitmap()
+            if (!installProject(candidate)) return@checkSaveOrDiscardIfDirty
             resetCanvasTransform()
             showBanner("New Sketch (${project.name}): ${targetW} × ${targetH}")
             invalidate()
@@ -2479,14 +2431,14 @@ class SketchWorkspaceView(
     }
 
     fun applyImportedBitmapAsNewProject(bmp: android.graphics.Bitmap, suggestedName: String) {
-        project.releaseAll()
-        project = SketchProjectState(
+        val candidate = SketchProjectState(
             name = suggestedName.ifBlank { SketchProjectState.nextDefaultName() },
-            width = bmp.width,
-            height = bmp.height,
+            width = bmp.width.coerceAtMost(8192),
+            height = bmp.height.coerceAtMost(8192),
             isDirty = true,
             isSavedOnce = false
         )
+        if (!installProject(candidate)) { bmp.recycle(); return }
         val layerBmp = project.ensureCanvasBitmap()
         val c = Canvas(layerBmp)
         c.drawBitmap(bmp, null, RectF(0f, 0f, layerBmp.width.toFloat(), layerBmp.height.toFloat()), null)
@@ -2574,7 +2526,7 @@ class SketchWorkspaceView(
         val paperTint = modEngine.resolveUiPalette().paperTint
         val appCtx = context.applicationContext
         val snapTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.temporalStrokes.map { it.deepCopy() }
+        val temporalSnapshot = project.temporalStrokes.toList()
 
         Thread {
             val res = ProjectStorageManager.saveProjectToDevice(
@@ -2615,7 +2567,7 @@ class SketchWorkspaceView(
         val paperTint = modEngine.resolveUiPalette().paperTint
         val appCtx = context.applicationContext
         val snapTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.temporalStrokes.map { it.deepCopy() }
+        val temporalSnapshot = project.temporalStrokes.toList()
 
         Thread {
             val res = ProjectStorageManager.exportStaticFormatToDevice(
@@ -2655,7 +2607,7 @@ class SketchWorkspaceView(
         val paperTint = modEngine.resolveUiPalette().paperTint
         val appCtx = context.applicationContext
         val startTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.temporalStrokes.map { it.deepCopy() }
+        val temporalSnapshot = project.temporalStrokes.toList()
 
         val chosenDur = animExportDurationSec.coerceIn(0.5f, 60f)
         Thread {

@@ -20,8 +20,52 @@ import kotlin.random.Random
 
 object UnifiedBrushRenderer {
     val shaderVM = BrushShaderVM()
-    val previewRadiiHistory = mutableListOf<Float>()
-    val canvasRadiiHistory = mutableListOf<Float>()
+    private val previewVM = BrushShaderVM()
+    private val drawingVM = BrushShaderVM()
+    private val clockStart = System.nanoTime()
+    private var lastColor = 0
+    private var hslReady = false
+    private val matrix = android.graphics.Matrix()
+    private var softShader: RadialGradient?=null
+    private var lastInner=0
+    private var lastOuter=0
+    private var lastStop=0f
+
+    // Reuse the gradient for any radius. Its matrix is local to the main-thread stamp.
+    private fun radial(radius:Float, inner:Int, outer:Int, stop:Float):RadialGradient {
+        if(softShader==null || inner!=lastInner || outer!=lastOuter || stop!=lastStop) {
+            softShader=RadialGradient(0f,0f,1f,intArrayOf(inner,outer,Color.TRANSPARENT),
+                floatArrayOf(0f,stop,1f),Shader.TileMode.CLAMP)
+            lastInner=inner;lastOuter=outer;lastStop=stop
+        }
+        matrix.setScale(radius,radius)
+        return checkNotNull(softShader).also { it.setLocalMatrix(matrix) }
+    }
+    private var cachedBrush: SketchBrushItem? = null
+    private var webReach = 0f
+    private var webBranches = 0
+    private var nibLobes = 0
+    private var coreOpacity = 0f
+    private var petalOpacity = 0f
+    private var softness = 0f
+    private var program: String? = null
+    private var flow = 1f
+    private fun prepare(brush: SketchBrushItem) {
+        cachedBrush = brush
+        val p = brush.modParams
+        program = p["code"]?.takeUnless { it.isBlank() }
+        webReach = (p["reach"]?.toFloatOrNull() ?: 135f) * (brush.size / 38f).coerceIn(.35f,3f)
+        webBranches = (p["branches"]?.toIntOrNull() ?: 3).coerceIn(1,8)
+        nibLobes = (p["lobes"]?.toIntOrNull() ?: 5).coerceIn(3,12)
+        coreOpacity = (p["core_opac"]?.toFloatOrNull() ?: 96f)/100f
+        petalOpacity = (p["petal_opac"]?.toFloatOrNull() ?: 36f)/100f
+        softness = (p["feather_smooth"]?.toFloatOrNull() ?: 88f)/100f
+        flow = when {
+            brush.brushType==SketchBrushType.MARKER -> .32f
+            brush.hardness<75f -> .22f+(brush.spacing/100f).coerceIn(.02f,1f)*.65f
+            else -> 1f
+        }
+    }
     var livePhysicsAgents: MutableList<LivePhysicsAgent>? = null
 
     private val dabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -41,7 +85,7 @@ object UnifiedBrushRenderer {
     private val reusableOvalRect = RectF()
     private val reusableHsl = FloatArray(3)
 
-    fun renderSingleDab(
+    internal fun renderSingleDab(
         canvas: Canvas,
         brush: SketchBrushItem,
         x: Float,
@@ -54,7 +98,8 @@ object UnifiedBrushRenderer {
         deterministicRandom: Boolean,
         procHistory: MutableList<PointF>?,
         smudgeBitmap: Bitmap?,
-        smudgeCarryColorHolder: IntArray?
+        smudgeCarryColorHolder: IntArray?,
+        history: TileHistory? = null
     ) {
         val pClamped = pressureNorm.coerceIn(0.05f, 1.0f)
         val sizePressScale = (brush.sizeLightPressure + (brush.sizeHeavyPressure - brush.sizeLightPressure) * pClamped) / 100f
@@ -91,14 +136,8 @@ object UnifiedBrushRenderer {
             dabAlpha = (dabAlpha * oFactor).roundToInt().coerceIn(2, 255)
         }
 
-        val spacingNorm = (brush.spacing / 100f).coerceIn(0.02f, 1f)
-        val flowScale = if (brush.brushType == SketchBrushType.MARKER) {
-            0.32f
-        } else if (brush.hardness < 75f) {
-            (0.22f + spacingNorm * 0.65f).coerceIn(0.18f, 1f)
-        } else {
-            1f
-        }
+        if (dabIndex==0 || brush !== cachedBrush) prepare(brush)
+        val flowScale = flow
         val effectiveAlpha = (dabAlpha * flowScale).roundToInt().coerceIn(2, 255)
 
         val isEraseMode = (brush.brushType == SketchBrushType.ERASER || isTransparentColor)
@@ -108,29 +147,23 @@ object UnifiedBrushRenderer {
         val cg = if (isEraseMode) 0 else Color.green(baseColor)
         val cb = if (isEraseMode) 0 else Color.blue(baseColor)
 
-        val vmCode = brush.modParams["code"]
-        if (!vmCode.isNullOrBlank()) {
+        val vmCode = program
+        if (vmCode != null) {
             val radAngle = tangentDeg * 0.017453292f
             val tx = cos(radAngle)
             val ty = sin(radAngle)
             val nx = -ty
             val ny = tx
-            val histList = procHistory ?: mutableListOf()
-            val radList = if (deterministicRandom) previewRadiiHistory else canvasRadiiHistory
-            if (dabIndex == 0) {
-                histList.clear()
-                radList.clear()
-                shaderVM.resetMemory()
+            val vm = if (deterministicRandom) previewVM else drawingVM
+            vm.history = history
+            if (!hslReady || baseColor != lastColor) {
+                hslReady = true
+                ColorStudioState.colorToHslOut(baseColor,reusableHsl)
+                lastColor = baseColor
             }
-            histList.add(PointF(drawX, drawY))
-            radList.add(rad)
-            if (histList.size > 180) {
-                histList.removeAt(0)
-                if (radList.isNotEmpty()) radList.removeAt(0)
-            }
-            ColorStudioState.colorToHslOut(baseColor, reusableHsl)
-            val timeNow = (System.nanoTime() / 1_000_000_000.0).toFloat()
-            shaderVM.executeDabProgram(
+            val timeNow = ((System.nanoTime()-clockStart) / 1_000_000_000.0).toFloat()
+            try {
+                vm.executeDabProgram(
                 code = vmCode,
                 canvas = canvas,
                 x = drawX,
@@ -151,35 +184,39 @@ object UnifiedBrushRenderer {
                 baseAlpha = (dabAlpha / 255f).coerceIn(0.02f, 1f),
                 isErase = isEraseMode,
                 deterministicRandom = deterministicRandom,
-                historyPts = histList,
-                historyRadii = radList,
                 canvasBitmap = smudgeBitmap,
                 activeAgentsOut = if (deterministicRandom) null else livePhysicsAgents,
                 fillPaint = dabPaint,
                 strokePaint = strokeLinePaint,
                 dstOutXfer = dstOutXfer
-            )
+                )
+            } finally { vm.history=null }
             return
         }
 
         if (brush.modMode == "procedural_web") {
-            val reach = (brush.modParams["reach"]?.toFloatOrNull() ?: 135f) * (brush.size / 38f).coerceIn(0.35f, 3f)
-            val branches = (brush.modParams["branches"]?.toIntOrNull() ?: 3).coerceIn(1, 8)
+            val reach = webReach
+            val branches = webBranches
+            history?.disc(drawX,drawY,max(2.3f*rad,2f))
             if (procHistory != null) {
                 if (procHistory.isEmpty() || hypot(drawX - procHistory.last().x, drawY - procHistory.last().y) >= 4f) {
-                    procHistory.add(PointF(drawX, drawY))
-                    if (procHistory.size > 140) procHistory.removeAt(0)
+                    val pt=if(procHistory.size==40) procHistory.removeAt(0) else PointF()
+                    pt.set(drawX,drawY)
+                    procHistory.add(pt)
                 }
                 strokeLinePaint.xfermode = activeXfer
                 strokeLinePaint.shader = null
                 strokeLinePaint.strokeWidth = (rad * 0.14f).coerceAtLeast(1.3f)
                 for (hIdx in max(0, procHistory.size - 40) until procHistory.size - 1) {
                     val hp = procHistory[hIdx]
-                    val d = hypot(drawX - hp.x, drawY - hp.y)
-                    if (d in 6f..reach) {
+                    val dx=drawX-hp.x; val dy=drawY-hp.y
+                    val d2=dx*dx+dy*dy
+                    if (d2>=36f && reach>=6f && d2<=reach*reach) {
+                        val d=kotlin.math.sqrt(d2)
                         val falloff = 1f - d / reach
                         val webA = (dabAlpha * falloff * falloff * 0.52f).toInt().coerceIn(4, 200)
                         strokeLinePaint.color = Color.argb(webA, cr, cg, cb)
+                        history?.line(drawX,drawY,hp.x,hp.y,strokeLinePaint.strokeWidth)
                         canvas.drawLine(drawX, drawY, hp.x, hp.y, strokeLinePaint)
                     }
                 }
@@ -209,13 +246,14 @@ object UnifiedBrushRenderer {
         }
 
         if (brush.modMode == "custom_harmonic_nib") {
-            val lobes = (brush.modParams["lobes"]?.toIntOrNull() ?: 5).coerceIn(3, 12)
-            val coreOpac = (brush.modParams["core_opac"]?.toFloatOrNull() ?: 96f) / 100f
-            val petalOpac = (brush.modParams["petal_opac"]?.toFloatOrNull() ?: 36f) / 100f
-            val featherSmooth = (brush.modParams["feather_smooth"]?.toFloatOrNull() ?: 88f) / 100f
+            val lobes = nibLobes
+            val coreOpac = coreOpacity
+            val petalOpac = petalOpacity
+            val featherSmooth = softness
 
             dabPaint.xfermode = activeXfer
             val outerR = rad * (1.2f + featherSmooth * 0.65f)
+            history?.disc(drawX,drawY,max(outerR,rad*1.25f))
             dabPaint.color = Color.WHITE
             dabPaint.shader = RadialGradient(
                 drawX, drawY, outerR.coerceAtLeast(2f),
@@ -257,6 +295,7 @@ object UnifiedBrushRenderer {
             return
         }
 
+        history?.disc(drawX,drawY,rad * if (brush.brushType==SketchBrushType.GLOW) 1.9f else 1.1f)
         when (brush.brushType) {
             SketchBrushType.SMUDGE -> {
                 var sCol = baseColor
@@ -281,12 +320,8 @@ object UnifiedBrushRenderer {
                 dabPaint.xfermode = activeXfer
                 val smAlpha = (dabAlpha * 0.55f).toInt().coerceIn(8, 190)
                 dabPaint.color = Color.WHITE
-                dabPaint.shader = RadialGradient(
-                    drawX, drawY, rad.coerceAtLeast(2f),
-                    intArrayOf(Color.argb(smAlpha, sr, sg, sb), Color.argb(smAlpha / 2, sr, sg, sb), Color.TRANSPARENT),
-                    floatArrayOf(0f, (brush.hardness / 100f).coerceIn(0.15f, 0.85f), 1f),
-                    Shader.TileMode.CLAMP
-                )
+                dabPaint.shader = radial(max(rad,2f),Color.argb(smAlpha,sr,sg,sb),
+                    Color.argb(smAlpha/2,sr,sg,sb),(brush.hardness/100f).coerceIn(.15f,.85f))
                 drawTransformedStampShape(canvas, drawX, drawY, rad, brush)
                 dabPaint.shader = null
                 dabPaint.xfermode = null
@@ -296,17 +331,13 @@ object UnifiedBrushRenderer {
                 dabPaint.xfermode = activeXfer
                 val outerR = rad * 1.9f
                 dabPaint.color = Color.WHITE
-                dabPaint.shader = RadialGradient(
-                    drawX, drawY, outerR.coerceAtLeast(2f),
-                    intArrayOf(
-                        Color.argb(dabAlpha, if (isEraseMode) 0 else 255, if (isEraseMode) 0 else 255, if (isEraseMode) 0 else 255),
-                        Color.argb((dabAlpha * 0.45f).toInt().coerceIn(8, 160), cr, cg, cb),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.38f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawCircle(drawX, drawY, outerR, dabPaint)
+                val core=if(isEraseMode) 0 else 0xffffff
+                dabPaint.shader = radial(max(outerR,2f),(dabAlpha shl 24) or core,
+                    Color.argb((dabAlpha*.45f).toInt().coerceIn(8,160),cr,cg,cb),.38f)
+                canvas.save()
+                canvas.translate(drawX,drawY)
+                canvas.drawCircle(0f,0f,outerR,dabPaint)
+                canvas.restore()
                 dabPaint.shader = null
                 dabPaint.xfermode = null
             }
@@ -319,19 +350,16 @@ object UnifiedBrushRenderer {
                     val coreStop = (hardNorm * 0.75f).coerceIn(0.02f, 0.75f)
                     val midAlpha = (effectiveAlpha * (0.35f + hardNorm * 0.45f)).toInt().coerceIn(2, 240)
                     dabPaint.color = Color.WHITE
-                    dabPaint.shader = RadialGradient(
-                        0f, 0f, rad.coerceAtLeast(1.5f),
-                        intArrayOf(
-                            Color.argb(effectiveAlpha, cr, cg, cb),
-                            Color.argb(midAlpha, cr, cg, cb),
-                            Color.TRANSPARENT
-                        ),
-                        floatArrayOf(0f, coreStop, 1f),
-                        Shader.TileMode.CLAMP
-                    )
+                    dabPaint.shader = radial(max(rad,1.5f),Color.argb(effectiveAlpha,cr,cg,cb),
+                        Color.argb(midAlpha,cr,cg,cb),coreStop)
                 } else {
                     dabPaint.shader = null
                     dabPaint.color = Color.argb(effectiveAlpha, cr, cg, cb)
+                    if(brush.roundness>=96f && brush.grainStrength<=5f) {
+                        canvas.drawCircle(drawX,drawY,rad,dabPaint)
+                        dabPaint.xfermode=null
+                        return
+                    }
                 }
 
                 canvas.save()
@@ -385,86 +413,7 @@ object UnifiedBrushRenderer {
         timeSec: Float,
         vmInstance: BrushShaderVM = shaderVM
     ) {
-        if (temporalStrokes.isEmpty()) return
-        val localFillPaint = vmInstance.localFillPaint
-        val localStrokePaint = vmInstance.localStrokePaint
-        val localDstOut = vmInstance.localDstOut
-        val baseHsl = FloatArray(3)
-
-        val clipRect = Rect()
-        val hasClip = canvas.getClipBounds(clipRect) && clipRect.width() > 0 && clipRect.height() > 0
-
-        for (sIdx in temporalStrokes.indices) {
-            val ts = temporalStrokes[sIdx]
-            val nCount = ts.nodes.size
-            if (nCount == 0) continue
-
-            if (hasClip) {
-                var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY
-                var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
-                var maxR = 0f
-                for (i in 0 until nCount) {
-                    val nd = ts.nodes[i]
-                    if (nd.x < minX) minX = nd.x
-                    if (nd.x > maxX) maxX = nd.x
-                    if (nd.y < minY) minY = nd.y
-                    if (nd.y > maxY) maxY = nd.y
-                    if (nd.radius > maxR) maxR = nd.radius
-                }
-                val pad = maxR * 3.5f + ts.waveAmp + 28f
-                if (maxX + pad < clipRect.left || minX - pad > clipRect.right ||
-                    maxY + pad < clipRect.top || minY - pad > clipRect.bottom
-                ) continue
-            }
-
-            ColorStudioState.colorToHslOut(ts.color, baseHsl)
-
-            if (ts.vmCode.isNotEmpty()) {
-                val program = vmInstance.getCompiledProgram(ts.vmCode)
-                if (program.bytecode.isEmpty()) continue
-                vmInstance.beginStroke(nCount, program)
-
-                for (i in 0 until nCount) {
-                    val nd = ts.nodes[i]
-                    vmInstance.pushHistoryNode(nd.x, nd.y, nd.radius)
-                    vmInstance.executeCompiledNode(
-                        program = program, canvas = canvas, gpuBatcher = null,
-                        x = nd.x, y = nd.y, nx = nd.nx, ny = nd.ny, tx = nd.tx, ty = nd.ty,
-                        tangentDeg = nd.tangentDeg, radius = nd.radius, pressure = nd.pressure,
-                        speed = 1f, dabIndex = nd.dabIndex, timeSec = timeSec,
-                        baseHue = baseHsl[0], baseSat = baseHsl[1], baseLit = baseHsl[2],
-                        baseAlpha = (nd.alpha / 255f).coerceIn(0.02f, 1f),
-                        isErase = ts.isErase, deterministicRandom = true,
-                        syncHistoryPts = null, canvasBitmap = canvasBitmap, activeAgentsOut = null,
-                        fillPaint = localFillPaint, strokePaint = localStrokePaint, dstOutXfer = localDstOut
-                    )
-                }
-                vmInstance.flushCanvasBatch(canvas, localStrokePaint, localDstOut)
-                continue
-            }
-
-            localFillPaint.shader = null
-            localFillPaint.xfermode = if (ts.isErase) localDstOut else null
-            for (i in 0 until nCount) {
-                val nd = ts.nodes[i]
-                val wave = sin(timeSec * ts.speed + nd.phase) * ts.waveAmp
-                val animX = nd.x + nd.nx * wave; val animY = nd.y + nd.ny * wave
-                val pulse = 0.78f + 0.28f * sin(timeSec * (ts.speed * 1.3f) + nd.phase * 1.7f)
-                val curRad = (nd.radius * pulse).coerceAtLeast(1.5f)
-                val shiftedHue = (baseHsl[0] + sin(timeSec * 2f + nd.phase) * ts.hueShift + 360f) % 360f
-                val glowCol = ColorStudioState.hslToColor(shiftedHue, baseHsl[1].coerceAtLeast(0.75f), baseHsl[2].coerceIn(0.35f, 0.7f))
-                val rgb = glowCol and 0xFFFFFF
-                val aOuter = (nd.alpha * 0.14f).toInt().coerceIn(3, 75)
-                val aMid = (nd.alpha * 0.34f).toInt().coerceIn(6, 150)
-                localFillPaint.color = (aOuter shl 24) or rgb
-                canvas.drawCircle(animX, animY, curRad * 2.1f, localFillPaint)
-                localFillPaint.color = (aMid shl 24) or rgb
-                canvas.drawCircle(animX, animY, curRad * 1.25f, localFillPaint)
-                localFillPaint.color = (nd.alpha shl 24) or 0xFFFFFF
-                canvas.drawCircle(animX, animY, curRad * 0.42f, localFillPaint)
-            }
-            localFillPaint.xfermode = null
-        }
+        vmInstance.motion.render(canvas,null,temporalStrokes,canvasBitmap,timeSec)
     }
 
     fun renderTemporalStrokesGpu(
@@ -474,55 +423,6 @@ object UnifiedBrushRenderer {
         timeSec: Float,
         vmInstance: BrushShaderVM
     ) {
-        if (temporalStrokes.isEmpty()) return
-        val localFillPaint = vmInstance.localFillPaint
-        val localStrokePaint = vmInstance.localStrokePaint
-        val localDstOut = vmInstance.localDstOut
-        val baseHsl = FloatArray(3)
-
-        for (sIdx in temporalStrokes.indices) {
-            val ts = temporalStrokes[sIdx]
-            val nCount = ts.nodes.size
-            if (nCount == 0) continue
-
-            gpuBatcher.setEraseMode(ts.isErase)
-            ColorStudioState.colorToHslOut(ts.color, baseHsl)
-
-            if (ts.vmCode.isNotEmpty()) {
-                val program = vmInstance.getCompiledProgram(ts.vmCode)
-                if (program.bytecode.isEmpty()) continue
-                vmInstance.beginStroke(nCount, program)
-
-                for (i in 0 until nCount) {
-                    val nd = ts.nodes[i]
-                    vmInstance.pushHistoryNode(nd.x, nd.y, nd.radius)
-                    vmInstance.executeCompiledNode(
-                        program = program, canvas = null, gpuBatcher = gpuBatcher,
-                        x = nd.x, y = nd.y, nx = nd.nx, ny = nd.ny, tx = nd.tx, ty = nd.ty,
-                        tangentDeg = nd.tangentDeg, radius = nd.radius, pressure = nd.pressure,
-                        speed = 1f, dabIndex = nd.dabIndex, timeSec = timeSec,
-                        baseHue = baseHsl[0], baseSat = baseHsl[1], baseLit = baseHsl[2],
-                        baseAlpha = (nd.alpha / 255f).coerceIn(0.02f, 1f),
-                        isErase = ts.isErase, deterministicRandom = true,
-                        syncHistoryPts = null, canvasBitmap = canvasBitmap, activeAgentsOut = null,
-                        fillPaint = localFillPaint, strokePaint = localStrokePaint, dstOutXfer = localDstOut
-                    )
-                }
-                continue
-            }
-
-            for (i in 0 until nCount) {
-                val nd = ts.nodes[i]
-                val wave = sin(timeSec * ts.speed + nd.phase) * ts.waveAmp
-                val animX = nd.x + nd.nx * wave; val animY = nd.y + nd.ny * wave
-                val pulse = 0.78f + 0.28f * sin(timeSec * (ts.speed * 1.3f) + nd.phase * 1.7f)
-                val curRad = (nd.radius * pulse).coerceAtLeast(1.5f)
-                val shiftedHue = (baseHsl[0] + sin(timeSec * 2f + nd.phase) * ts.hueShift + 360f) % 360f
-                val glowCol = ColorStudioState.hslToColor(shiftedHue, baseHsl[1].coerceAtLeast(0.75f), baseHsl[2].coerceIn(0.35f, 0.7f))
-                gpuBatcher.addCircle(animX, animY, curRad * 2.2f, glowCol, (nd.alpha * 0.42f).toInt().coerceIn(8, 160), 0.55f)
-                gpuBatcher.addCircle(animX, animY, curRad * 0.42f, Color.WHITE, nd.alpha, 0.1f)
-            }
-        }
-        gpuBatcher.flush()
+        vmInstance.motion.render(null,gpuBatcher,temporalStrokes,canvasBitmap,timeSec)
     }
 }

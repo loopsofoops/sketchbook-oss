@@ -90,6 +90,19 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
         rootLayout.addView(inlineEditText, FrameLayout.LayoutParams(0, 0))
 
         setContentView(rootLayout)
+        // Ask for the fastest refresh mode at the current resolution, up to the T4x panel rate.
+        // Android still controls power, thermal limits and the actual refresh rate.
+        if (Build.VERSION.SDK_INT >= 30) {
+            val panel = display
+            if (panel != null) {
+                val active = panel.mode
+                val hz = panel.supportedModes.filter {
+                    it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight &&
+                        it.refreshRate <= 121f
+                }.maxOfOrNull { it.refreshRate } ?: 0f
+                if(hz > 60.5f) window.attributes = window.attributes.apply { preferredRefreshRate=hz }
+            }
+        }
         requestLegacyStoragePermissionsIfNeeded()
     }
 
@@ -180,7 +193,12 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
             val uri: Uri = data?.data ?: return
             try {
                 contentResolver.openInputStream(uri)?.use { inputStream ->
-                    val decoded = BitmapFactory.decodeStream(inputStream)
+                    val info=BitmapFactory.Options().apply { inJustDecodeBounds=true }
+                    BitmapFactory.decodeStream(inputStream,null,info)
+                    val opts=BitmapFactory.Options()
+                    while(maxOf(info.outWidth,info.outHeight)/opts.inSampleSize.coerceAtLeast(1)>16384)
+                        opts.inSampleSize=opts.inSampleSize.coerceAtLeast(1)*2
+                    val decoded=contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it,null,opts) }
                     if (decoded != null) {
                         val fileName = queryFileName(uri).substringBeforeLast(".")
                         workspaceView.applyImportedBitmapAsNewProject(decoded, fileName)
@@ -190,6 +208,8 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
                 }
             } catch (e: Exception) {
                 workspaceView.showBanner("Import error: ${e.message}")
+            } catch (_:OutOfMemoryError) {
+                workspaceView.showBanner("Not enough memory to import this image")
             }
         }
     }
