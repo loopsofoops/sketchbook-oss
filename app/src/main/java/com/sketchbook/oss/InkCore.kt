@@ -11,6 +11,7 @@ internal object InkCore {
     }
     external fun deposit(b:Bitmap,d:FloatArray,count:Int,color:Int,style:Int,erase:Boolean,
         hard:Float,grain:Float,ratio:Float,angle:Float,spacing:Float,carry:Int):Long
+    external fun blend(dst:Bitmap,src:Bitmap,mode:Int,opacity:Int)
     external fun readTiff(path:String,target:Bitmap?):Long
 }
 
@@ -33,6 +34,7 @@ internal class InkQueue {
         SketchBrushType.SMUDGE -> 8
         SketchBrushType.ERASER -> 9
         else -> when(b.iconStyle) {
+            BrushIconStyle.SOFT_ERASER,BrushIconStyle.HARD_ERASER -> 9
             BrushIconStyle.WOOD_PENCIL -> 1
             BrushIconStyle.CHISEL_MARKER -> 2
             BrushIconStyle.AIRBRUSH -> 3

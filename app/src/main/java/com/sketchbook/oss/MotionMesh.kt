@@ -17,21 +17,22 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
     private val cache=LinkedHashMap<MotionNodes.Block,Chunk>(64,.75f,true)
     private var bytes=0
     private val paint=Paint().apply { color=Color.WHITE }
-    private val specs=arrayOfNulls<MeshSpecification>(9)
-    private val disabled=BooleanArray(9)
+    private val specs=arrayOfNulls<MeshSpecification>(30)
+    private val disabled=BooleanArray(30)
     private val clip=Rect()
-    private val parts=intArrayOf(3,4,13,0,3,17,3,7,5)
+    private val parts=intArrayOf(3,4,13,0,3,17,3,7,5,3,6,4,5,4,2,5,5,8,4,3,3,4,6,6,3,7,2,5,1,3)
     var submitted=0; private set
     var rebuilt=0; private set
     var fallback=0; private set
     var batches=0; private set
     fun clear(){cache.clear();bytes=0}
 
-    fun render(c:Canvas,strokes:List<TemporalAnimatedStroke>,bitmap:Bitmap,time:Float,scale:Float) {
-        submitted=0;rebuilt=0;fallback=0;batches=0
+    private var budget=0L
+    fun begin(){submitted=0;rebuilt=0;fallback=0;batches=0;budget=0L}
+    fun render(c:Canvas,strokes:List<TemporalAnimatedStroke>,bitmap:Bitmap,time:Float,scale:Float,append:Boolean=false) {
+        if(!append)begin()
         if(!c.getClipBounds(clip))return
         val px=1f/scale.coerceIn(.00001f,1e5f)
-        var budget=0L
         for(n in strokes.indices){
             val s=strokes[n]
             val mode=s.kernel
@@ -124,7 +125,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
         bounds.inset(-pad,-pad)
         verts.rewind();indices.rewind()
         val mesh=Mesh(spec,Mesh.TRIANGLES,verts,idx,indices,bounds)
-        mesh.setFloatUniform("hsl",s.hsl[0],s.hsl[1],s.hsl[2])
+        mesh.setFloatUniform("hsl",Color.red(s.color)/255f,Color.green(s.color)/255f,Color.blue(s.color)/255f)
         if(s.kernel==0)mesh.setFloatUniform("glow",s.speed,s.waveAmp,s.hueShift)
         return Chunk(mesh,bounds,count,blocks[end-1].revision,quads*(stride*4+12))
     }
@@ -294,6 +295,153 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                 rgb=pigment(h+life*50.0,0.95,0.75-life*0.35);
               }
             """
+            9->"""
+                float q=t*3.2+i*0.31+k*2.094;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*(0.0));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.52+0.39*sin(q));rad=max(0.5,r*(0.04));kind=1.0;a*=(0.64+0.3*cos(q));
+            """
+            10->"""
+                float q=t*2.0+i*0.25+k*1.047;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.55*cos(q))+normal*(0.55*sin(q)));
+                float theta=q+0.52;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.34);rad=max(0.5,r*(0.085));kind=0.0;a*=(1.0);
+            """
+            11->"""
+                float q=t*4.0+k*1.57+i*0.76;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(k*0.32-0.48)+normal*(sin(q)));
+                float theta=1.73;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.24);rad=max(0.5,r*(0.052));kind=0.0;a*=(0.52+0.47*cos(q));
+            """
+            12->"""
+                float q=t*2.0+i*0.77+k*2.4;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(cos(q*1.4)*0.86)+normal*(sin(q)*1.12));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.0);rad=max(0.5,r*(0.13+0.09*cos(q*2.0)));kind=0.0;a*=(0.66+0.33*sin(q));
+            """
+            13->"""
+                float q=t*4.8+i*0.22;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*(0.0));
+                float theta=k*0.785+q*0.3;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.58+0.34*cos(q+k*1.57));rad=max(0.5,r*(0.065));kind=0.0;a*=(1.0);
+            """
+            14->"""
+                float q=t*3.4+i*0.64+k*3.142;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.22*cos(q))+normal*(0.34*sin(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.32+0.16*cos(q));rad=max(0.5,r*(0.075));kind=1.0;a*=(0.9);
+            """
+            15->"""
+                float q=t*2.7+i*0.5+k*0.8;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*((k-2.0)*0.35+0.24*sin(q)));
+                float theta=cos(q)*0.36;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.26);rad=max(0.5,r*(0.053));kind=0.0;a*=(0.76+0.24*cos(q));
+            """
+            16->"""
+                float q=t*3.7+i*0.33;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.14*k)+normal*(0.0));
+                float theta=0.85+0.6*sin(q+k*0.4);dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.86-0.13*k);rad=max(0.5,r*(0.053));kind=0.0;a*=(0.93);
+            """
+            17->"""
+                float q=t*0.9+i*0.1+k*0.7854;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.85*cos(q))+normal*(0.85*sin(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.1+0.06*sin(q*4.0));rad=max(0.5,r*(0.04));kind=1.0;a*=(1.0);
+            """
+            18->"""
+                float q=t*4.0+i*0.913+k*2.4;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(cos(q)*0.6)+normal*(sin(q)*0.6));
+                float theta=q;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.11+0.3*abs(sin(q*2.0)));rad=max(0.5,r*(0.07));kind=0.0;a*=(0.95);
+            """
+            19->"""
+                float q=t*3.1+i*0.45+k*2.094;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.3*cos(q))+normal*(0.3*sin(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.62);rad=max(0.5,r*(0.066));kind=1.0;a*=(0.77);
+            """
+            20->"""
+                float q=t*5.0-i*0.65+k*1.71;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*(k*0.5-0.5));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.05+0.33*abs(cos(q)));rad=max(0.5,r*(0.093));kind=0.0;a*=(0.57+0.42*sin(q));
+            """
+            21->"""
+                float q=t*1.7+i*0.27+k*1.5708;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(cos(q)*0.56)+normal*(sin(q)*0.56));
+                float theta=q+1.5708;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.56);rad=max(0.5,r*(0.052));kind=0.0;a*=(1.0);
+            """
+            22->"""
+                float q=t*2.8+i*0.51+k*1.047;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(sin(q)*0.85)+normal*(sin(q*2.0)*0.55));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.0);rad=max(0.5,r*(0.13));kind=0.0;a*=(0.93-0.115*k);
+            """
+            23->"""
+                float q=t*4.1-i*0.25-k*0.35;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.72*cos(q))+normal*(0.72*sin(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.0);rad=max(0.5,r*(0.255-k*0.036));kind=0.0;a*=(1.0-k*0.14);
+            """
+            24->"""
+                float q=t*3.8+i*0.46+k*2.094;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(k*0.47-0.47)+normal*(0.65*cos(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.19);rad=max(0.5,r*(0.061));kind=1.0;a*=(0.89);
+            """
+            25->"""
+                float q=t*3.0+i*0.39;float v=(k-3.0)*(0.25+0.12*cos(q))+sin(q);
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.5*cos(v))+normal*(0.5*sin(v)));
+                float theta=v;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.46);rad=max(0.5,r*(0.046));kind=0.0;a*=(0.99-k*0.08);
+            """
+            26->"""
+                float q=t*3.0+i*0.38+k*3.14159;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*(sin(q)*0.84));
+                float theta=q;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.44);rad=max(0.5,r*(0.11));kind=0.0;a*=(0.91);
+            """
+            27->"""
+                float q=t*1.6+i*0.19+k*1.2566;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.54*cos(q))+normal*(0.54*sin(q)));
+                float theta=0.0;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.26+0.09*sin(t*5.0+i));rad=max(0.5,r*(0.065));kind=1.0;a*=(1.0);
+            """
+            28->"""
+                float q=t*3.6+i*0.35;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(0.0)+normal*(0.6*sin(q)));
+                float theta=cos(q)*0.67;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.37);rad=max(0.5,r*(0.19+0.12*sin(q)));kind=0.0;a*=(1.0);
+            """
+            29->"""
+                float q=t*2.8+i*0.45+k*2.0944;float v=0.0;
+                float2 tangent=float2(normal.y,-normal.x);
+                pt+=r*(tangent*(cos(q)*0.42)+normal*(sin(q)*0.42));
+                float theta=q+1.5708;dir=tangent*cos(theta)+normal*sin(theta);
+                len=r*(0.7275);rad=max(0.5,r*(0.104+0.041*cos(q)));kind=0.0;a*=(1.0);
+            """
             else -> error("Use reference renderer")
             }
             return """
@@ -314,11 +462,11 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                 float2 normal=b.basis.zw;float2 pt=b.basis.xy;
                 float2 dir=float2(1.0,0.0);float2 special=pt;
                 float3 rgb=float3(0.0);float kind=0.0;float rad=0.0;float len=0.0;float soft=0.0;
-                $body
+                { $body }
                 float2 q=uv*(float2(kind==2.0?len:rad+len,kind==1.0||kind==5.0?rad+len:rad)+px);
                 Varyings o;
                 o.position=kind==4.0?special:pt+dir*q.x+float2(-dir.y,dir.x)*q.y;
-                o.metric=float4(q,len,rad);o.ink=float4(rgb,a);o.edge=float3(kind,px,soft);
+                o.metric=float4(q,len,rad);o.ink=float4(hsl,a);o.edge=float3(kind,px,soft);
                 return o;
             }
             """

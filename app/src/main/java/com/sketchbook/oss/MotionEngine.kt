@@ -24,7 +24,7 @@ internal object MotionPrograms {
                 7
             "var pulse = 0.8 + 0.25*sin(t*5.0 + i*0.7); circle(0, 0, r*0.55*pulse, mod(h + sin(t*3.0 + i)*20, 360), 0.98, 0.48, a, 0.45); circle(0, 0, r*0.28*pulse, mod(h + 35, 360), 0.95, 0.82, a, 0.2); for(k, 0, 2, 1) { var life = fract(t*(0.8 + k*0.25) + i*0.19 + k*0.33); var riseY = -life*r*1.85; var swayX = sin(life*6.28 + i + k)*r*0.45; circle(swayX, riseY, r*0.22*(1.0 - life*0.75), mod(h + life*50, 360), 0.95, 0.75 - life*0.35, a*(1.0 - life), 0.3); };" ->
                 8
-            else -> -1
+            else -> if(code.startsWith("studio:"))code.substringAfter(":").toIntOrNull()?.takeIf{it in 9..29}?:-1 else -1
         }
 }
 
@@ -152,18 +152,9 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
     private val unitX = Array(9) { n -> FloatArray(n) { cos(it * 2.0 * PI / n).toFloat() } }
     private val unitY = Array(9) { n -> FloatArray(n) { sin(it * 2.0 * PI / n).toFloat() } }
 
-    private fun color(hue: Float, sat: Float, lit: Float, alpha: Float): Int {
-        val a = (alpha * 255f).roundToInt().coerceIn(1, 255)
-        val rgb =
-            if (erase) 0
-            else
-                ColorStudioState.hslToColor(
-                    (hue % 360f + 360f) % 360f,
-                    sat.coerceIn(0f, 1f),
-                    lit.coerceIn(0f, 1f),
-                )
-        return (a shl 24) or (rgb and 0xffffff)
-    }
+    private var pigment=0
+    private fun color(hue: Float, sat: Float, lit: Float, alpha: Float): Int =
+        ((alpha*255f).roundToInt().coerceIn(1,255) shl 24) or pigment
 
     private fun disk(x: Float, y: Float, r: Float, col: Int) {
         val g = gpu
@@ -384,6 +375,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
             for (index in first until end) {
                 val ts = strokes[index]
                 if (ts.nodes.size == 0) continue
+                pigment=ts.color and 0xffffff
                 erase = ts.isErase
                 batch?.setEraseMode(erase)
                 val xfer = if (erase) vm.localDstOut else null
@@ -495,7 +487,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                             rad * 1.25f,
                             ((f[j + 5] * .34f).toInt().coerceIn(6, 150) shl 24) or rgb,
                         )
-                        disk(x, y, rad * .42f, (f[j + 5].toInt() shl 24) or 0xffffff)
+                        disk(x, y, rad * .42f, (f[j + 5].toInt() shl 24) or pigment)
                     }
                     1 -> {
                         val ph = t * 6.5f - i * .45f
@@ -670,6 +662,315 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                                 .3f,
                             )
                         }
+                    }
+                    9 -> repeat(3){part->
+                        val k=part.toFloat()
+                        val q=t*3.2f+i*0.31f+k*2.094f
+
+                        val dx=r*(0.0f)
+                        val dy=r*(0.0f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.52f+0.39f*sin(q))
+                        val thick=max(0.5f,r*(0.04f))
+                        val col=color(h,s,l,a*(0.64f+0.3f*cos(q)))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    10 -> repeat(6){part->
+                        val k=part.toFloat()
+                        val q=t*2.0f+i*0.25f+k*1.047f
+
+                        val dx=r*(0.55f*cos(q))
+                        val dy=r*(0.55f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.34f)
+                        val thick=max(0.5f,r*(0.085f))
+                        val col=color(h,s,l,a*(1.0f))
+                        val angle=q+0.52f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    11 -> repeat(4){part->
+                        val k=part.toFloat()
+                        val q=t*4.0f+k*1.57f+i*0.76f
+
+                        val dx=r*(k*0.32f-0.48f)
+                        val dy=r*(sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.24f)
+                        val thick=max(0.5f,r*(0.052f))
+                        val col=color(h,s,l,a*(0.52f+0.47f*cos(q)))
+                        val angle=1.73f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    12 -> repeat(5){part->
+                        val k=part.toFloat()
+                        val q=t*2.0f+i*0.77f+k*2.4f
+
+                        val dx=r*(cos(q*1.4f)*0.86f)
+                        val dy=r*(sin(q)*1.12f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.0f)
+                        val thick=max(0.5f,r*(0.13f+0.09f*cos(q*2.0f)))
+                        val col=color(h,s,l,a*(0.66f+0.33f*sin(q)))
+                        disk(cx,cy,thick,col)
+                    }
+                    13 -> repeat(4){part->
+                        val k=part.toFloat()
+                        val q=t*4.8f+i*0.22f
+
+                        val dx=r*(0.0f)
+                        val dy=r*(0.0f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.58f+0.34f*cos(q+k*1.57f))
+                        val thick=max(0.5f,r*(0.065f))
+                        val col=color(h,s,l,a*(1.0f))
+                        val angle=k*0.785f+q*0.3f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    14 -> repeat(2){part->
+                        val k=part.toFloat()
+                        val q=t*3.4f+i*0.64f+k*3.142f
+
+                        val dx=r*(0.22f*cos(q))
+                        val dy=r*(0.34f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.32f+0.16f*cos(q))
+                        val thick=max(0.5f,r*(0.075f))
+                        val col=color(h,s,l,a*(0.9f))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    15 -> repeat(5){part->
+                        val k=part.toFloat()
+                        val q=t*2.7f+i*0.5f+k*0.8f
+
+                        val dx=r*(0.0f)
+                        val dy=r*((k-2.0f)*0.35f+0.24f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.26f)
+                        val thick=max(0.5f,r*(0.053f))
+                        val col=color(h,s,l,a*(0.76f+0.24f*cos(q)))
+                        val angle=cos(q)*0.36f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    16 -> repeat(5){part->
+                        val k=part.toFloat()
+                        val q=t*3.7f+i*0.33f
+
+                        val dx=r*(0.14f*k)
+                        val dy=r*(0.0f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.86f-0.13f*k)
+                        val thick=max(0.5f,r*(0.053f))
+                        val col=color(h,s,l,a*(0.93f))
+                        val angle=0.85f+0.6f*sin(q+k*0.4f)
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    17 -> repeat(8){part->
+                        val k=part.toFloat()
+                        val q=t*0.9f+i*0.1f+k*0.7854f
+
+                        val dx=r*(0.85f*cos(q))
+                        val dy=r*(0.85f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.1f+0.06f*sin(q*4.0f))
+                        val thick=max(0.5f,r*(0.04f))
+                        val col=color(h,s,l,a*(1.0f))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    18 -> repeat(4){part->
+                        val k=part.toFloat()
+                        val q=t*4.0f+i*0.913f+k*2.4f
+
+                        val dx=r*(cos(q)*0.6f)
+                        val dy=r*(sin(q)*0.6f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.11f+0.3f*abs(sin(q*2.0f)))
+                        val thick=max(0.5f,r*(0.07f))
+                        val col=color(h,s,l,a*(0.95f))
+                        val angle=q
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    19 -> repeat(3){part->
+                        val k=part.toFloat()
+                        val q=t*3.1f+i*0.45f+k*2.094f
+
+                        val dx=r*(0.3f*cos(q))
+                        val dy=r*(0.3f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.62f)
+                        val thick=max(0.5f,r*(0.066f))
+                        val col=color(h,s,l,a*(0.77f))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    20 -> repeat(3){part->
+                        val k=part.toFloat()
+                        val q=t*5.0f-i*0.65f+k*1.71f
+
+                        val dx=r*(0.0f)
+                        val dy=r*(k*0.5f-0.5f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.05f+0.33f*abs(cos(q)))
+                        val thick=max(0.5f,r*(0.093f))
+                        val col=color(h,s,l,a*(0.57f+0.42f*sin(q)))
+                        val angle=0.0f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    21 -> repeat(4){part->
+                        val k=part.toFloat()
+                        val q=t*1.7f+i*0.27f+k*1.5708f
+
+                        val dx=r*(cos(q)*0.56f)
+                        val dy=r*(sin(q)*0.56f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.56f)
+                        val thick=max(0.5f,r*(0.052f))
+                        val col=color(h,s,l,a*(1.0f))
+                        val angle=q+1.5708f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    22 -> repeat(6){part->
+                        val k=part.toFloat()
+                        val q=t*2.8f+i*0.51f+k*1.047f
+
+                        val dx=r*(sin(q)*0.85f)
+                        val dy=r*(sin(q*2.0f)*0.55f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.0f)
+                        val thick=max(0.5f,r*(0.13f))
+                        val col=color(h,s,l,a*(0.93f-0.115f*k))
+                        disk(cx,cy,thick,col)
+                    }
+                    23 -> repeat(6){part->
+                        val k=part.toFloat()
+                        val q=t*4.1f-i*0.25f-k*0.35f
+
+                        val dx=r*(0.72f*cos(q))
+                        val dy=r*(0.72f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.0f)
+                        val thick=max(0.5f,r*(0.255f-k*0.036f))
+                        val col=color(h,s,l,a*(1.0f-k*0.14f))
+                        disk(cx,cy,thick,col)
+                    }
+                    24 -> repeat(3){part->
+                        val k=part.toFloat()
+                        val q=t*3.8f+i*0.46f+k*2.094f
+
+                        val dx=r*(k*0.47f-0.47f)
+                        val dy=r*(0.65f*cos(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.19f)
+                        val thick=max(0.5f,r*(0.061f))
+                        val col=color(h,s,l,a*(0.89f))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    25 -> repeat(7){part->
+                        val k=part.toFloat()
+                        val q=t*3.0f+i*0.39f
+                        val v=(k-3.0f)*(0.25f+0.12f*cos(q))+sin(q)
+                        val dx=r*(0.5f*cos(v))
+                        val dy=r*(0.5f*sin(v))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.46f)
+                        val thick=max(0.5f,r*(0.046f))
+                        val col=color(h,s,l,a*(0.99f-k*0.08f))
+                        val angle=v
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    26 -> repeat(2){part->
+                        val k=part.toFloat()
+                        val q=t*3.0f+i*0.38f+k*3.14159f
+
+                        val dx=r*(0.0f)
+                        val dy=r*(sin(q)*0.84f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.44f)
+                        val thick=max(0.5f,r*(0.11f))
+                        val col=color(h,s,l,a*(0.91f))
+                        val angle=q
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    27 -> repeat(5){part->
+                        val k=part.toFloat()
+                        val q=t*1.6f+i*0.19f+k*1.2566f
+
+                        val dx=r*(0.54f*cos(q))
+                        val dy=r*(0.54f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.26f+0.09f*sin(t*5.0f+i))
+                        val thick=max(0.5f,r*(0.065f))
+                        val col=color(h,s,l,a*(1.0f))
+                        arc(cx,cy,span,0.0f,360.0f,thick*2.0f,col)
+                    }
+                    28 -> repeat(1){part->
+                        val k=part.toFloat()
+                        val q=t*3.6f+i*0.35f
+
+                        val dx=r*(0.0f)
+                        val dy=r*(0.6f*sin(q))
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.37f)
+                        val thick=max(0.5f,r*(0.19f+0.12f*sin(q)))
+                        val col=color(h,s,l,a*(1.0f))
+                        val angle=cos(q)*0.67f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
+                    }
+                    29 -> repeat(3){part->
+                        val k=part.toFloat()
+                        val q=t*2.8f+i*0.45f+k*2.0944f
+
+                        val dx=r*(cos(q)*0.42f)
+                        val dy=r*(sin(q)*0.42f)
+                        val cx=x+ny*dx+nx*dy
+                        val cy=y-nx*dx+ny*dy
+                        val span=r*(0.7275f)
+                        val thick=max(0.5f,r*(0.104f+0.041f*cos(q)))
+                        val col=color(h,s,l,a*(1.0f))
+                        val angle=q+1.5708f
+                        val ex=(ny*cos(angle)+nx*sin(angle))*span
+                        val ey=(-nx*cos(angle)+ny*sin(angle))*span
+                        line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
                     }
                 }
                 px = x

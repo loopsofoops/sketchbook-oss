@@ -358,7 +358,8 @@ object DefaultBrushCatalog {
 
         return mutableListOf(
             SketchBrushSet("set_basic", "Basic", isPinned = true, brushes = basicBrushes),
-            SketchBrushSet("set_overlay", "overlay texture", isPinned = false, brushes = textureBrushes)
+            SketchBrushSet("set_overlay", "overlay texture", isPinned = false, brushes = textureBrushes),
+            MotionSet.create()
         )
     }
 }
@@ -378,8 +379,48 @@ class SketchProjectState(
     var isSavedOnce: Boolean = false,
     var lastSavedPath: String? = null
 ) {
-    var canvasBitmap: Bitmap? = null
-    val temporalStrokes = mutableListOf<TemporalAnimatedStroke>()
+    internal var book=Book()
+        set(value){field=value;layerCanvas=null;mix=null}
+    internal val active get()=book.active
+    internal val pass get()=active.passes.last()
+    var canvasBitmap:Bitmap?
+        get()=pass.pixels
+        set(value){pass.pixels=value;layerCanvas=null}
+    val temporalStrokes get()=pass.tracks
+    private var mix:Bitmap?=null
+    internal fun compositeBuffer()=mix?:Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888).also{mix=it}
+    internal fun canAdd(n:Int=1):Boolean{
+        val needed=4L*width*height*n
+        return book.bytes()+needed<=(Runtime.getRuntime().maxMemory()/2).coerceAtMost(384L shl 20)
+    }
+    internal fun beginPaint(animated:Boolean,erase:Boolean):Boolean {
+        val target=active
+        if(!target.shown || target.locked || erase && target.preserve)return false
+        val op=when{
+            erase && (target.animated() || target.passes.size>1 || pass.op!=0)->2
+            target.preserve->1
+            else->0
+        }
+        val split=op!=pass.op || !animated && temporalStrokes.isNotEmpty()
+        if(split && !canAdd())return false
+        val next=if(split)Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888) else null
+        pushUndoSnapshot()
+        if(split){
+            target.passes.add(Pass(next,op=op));layerCanvas=null
+        }
+        isDirty=true
+        return true
+    }
+    internal fun select(i:Int){book.index=i;layerCanvas=null}
+    internal fun addLayer():Boolean{
+        if(!canAdd() || book.layers.size>=128)return false
+        val pixel=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+        pushUndoSnapshot()
+        book.layers.add(ArtLayer("Layer ${book.layers.size+1}",passes=mutableListOf(Pass(pixel))))
+        select(book.layers.lastIndex)
+        isDirty=true
+        return true
+    }
     internal val history = TileHistory(this)
     private var layerCanvas: Canvas? = null
     fun ensureCanvasBitmap(): Bitmap {
@@ -401,13 +442,13 @@ class SketchProjectState(
     fun releaseAll() {
         layerCanvas = null
         history.clear()
-        canvasBitmap?.let { if (!it.isRecycled) it.recycle() }
-        canvasBitmap = null
-        temporalStrokes.clear()
+        for(layer in book.layers)for(p in layer.passes)p.pixels?.recycle()
+        mix?.recycle()
+        book=Book()
     }
 
     fun hasAnimatedStrokes(): Boolean {
-        return temporalStrokes.any { it.nodes.isNotEmpty() }
+        return book.layers.any{it.shown && it.animated()}
     }
 
     fun calcMegapixels(): Float {
@@ -422,14 +463,12 @@ class SketchProjectState(
 
         fun calculateMaxLayers(w: Int, h: Int): Int {
             if (w <= 0 || h <= 0) return 0
-            val mpx = (w.toLong() * h.toLong()) / 1_000_000f
-            if (mpx <= 0.01f) return 250
-            val raw = (390f / mpx).roundToInt()
-            return min(250, max(4, raw))
+            val bytes=(Runtime.getRuntime().maxMemory()/2).coerceAtMost(384L shl 20)
+            return (bytes/(w.toLong()*h*4)).coerceIn(1,128).toInt()
         }
 
         fun getHardwareScreenResolution(context: Context): Pair<Int, Int> {
-            return try {
+            val size=try {
                 val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val b = wm.maximumWindowMetrics.bounds
@@ -444,6 +483,21 @@ class SketchProjectState(
                 val dm = context.resources.displayMetrics
                 Pair(dm.widthPixels, dm.heightPixels)
             }
+            if(size.first in 1..8192 && size.second in 1..8192)return size
+            val dm=context.resources.displayMetrics
+            return if(dm.widthPixels in 1..8192 && dm.heightPixels in 1..8192)
+                min(dm.widthPixels,dm.heightPixels) to max(dm.widthPixels,dm.heightPixels) else 1080 to 1920
         }
     }
+}
+
+internal object MotionSet {
+    val names=arrayOf("Nimbus","Ribbon","Clockwork","Arc","Helix","Mandala","Spectrum","Atom","Ember","Echo","Pinwheel","Rain","Fireflies","Pulsar","Scales","Loom","Vane","Dandelion","Sparks","Gyroscope","Morse","Compass","Orbitals","Comet","Chime","Fan","Magnet","Petal","Tide","Prism")
+    val codes by lazy {listOf("")+ModCoreEngine.DEFAULT_MULTI_BUNDLE_SCRIPT.lineSequence().filter{it.contains("mode=\"vm_anim\"")}
+        .map{it.substringAfter("code=\"").substringBefore("\"")}.toList()+(9..29).map{"studio:$it"}}
+    fun create()=SketchBrushSet("studio_motion","Motion",false,names.mapIndexedTo(ArrayList()){i,name->
+        SketchBrushItem("motion$i",name,BrushIconStyle.TEXTURE_FROST,size=if(i==1)56f else 72f,
+            spacing=when(i){1,3,4,20,28->18f;0,6,8,15->36f;else->78f},modMode=if(i==0)"time_animated" else "vm_anim",
+            modParams=mapOf("code" to codes[i],"speed" to "3.8","wave" to "14","hue_shift" to "0","icon" to "studio"))
+    })
 }

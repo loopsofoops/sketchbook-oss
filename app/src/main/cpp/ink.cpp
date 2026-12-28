@@ -47,3 +47,25 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_sketchbook_oss_InkCore_readTiff(
     TIFFClose(t);
     return ok?(jlong(w)<<32)|h:0;
 }
+
+extern "C" JNIEXPORT void JNICALL Java_com_sketchbook_oss_InkCore_blend(
+    JNIEnv* e,jobject,jobject dst,jobject src,jint mode,jint opacity){
+    Pixels d(e,dst),s(e,src);
+    if(!d.ptr || !s.ptr || s.meta.width!=d.meta.width || s.meta.height!=d.meta.height) return;
+    const float gain=std::clamp(opacity,0,100)*.01f;
+    for(unsigned y=0;y<d.meta.height;y++){
+        auto* b=static_cast<uint8_t*>(d.ptr)+y*d.meta.stride;
+        auto* a=static_cast<uint8_t*>(s.ptr)+y*s.meta.stride;
+        for(unsigned x=0;x<s.meta.width;x++,a+=4,b+=4){
+            if(!a[3])continue;
+            float f=a[3]*gain/255.f,z=b[3]/255.f;
+            for(int i=0;i<3;i++){
+                float u=float(a[i])/a[3],v=b[3]?float(b[i])/b[3]:0.f;
+                float glow=std::min(1.f,u*u/std::max(.001f,1-v));
+                float mix=mode==6?std::max(0.f,u+v-1):mode==11?glow:(glow+v+u-u*v)*.5f;
+                b[i]=uint8_t(std::clamp((1-f)*b[i]+(1-z)*gain*a[i]+255*z*f*mix+.5f,0.f,255.f));
+            }
+            b[3]=uint8_t(255*(f+z*(1-f))+.5f);
+        }
+    }
+}

@@ -172,10 +172,11 @@ internal object RunLog {
 
     fun menu(activity:Activity,view:SketchWorkspaceView){
         val items=arrayOf("Current run • view and copy","Run history • last $KEEP","Copy latest errors and test results",
-            if(running.get())"Tests running…" else "Run extended tests", "Refresh performance snapshot","Clear local reports")
-        AlertDialog.Builder(activity).setTitle("Diagnostics")
+            if(running.get())"Tests running…" else "Run extended tests", "Refresh performance snapshot","Clear local reports","Layer names   "+if(view.studio.names)"On" else "Off")
+        AlertDialog.Builder(activity).setTitle("Preferences")
             .setItems(items){_,i->
                 when(i){
+                    6->view.studio.toggleNames()
                     0->report(activity,id)
                     1->io.execute{
                         val list=sessions()

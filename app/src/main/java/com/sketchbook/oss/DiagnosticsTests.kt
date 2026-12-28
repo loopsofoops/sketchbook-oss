@@ -22,6 +22,66 @@ internal object DiagnosticsTests {
         }
         return stroke
     }
+    internal fun layerProbe(tmp:File) {
+        val doc=SketchProjectState("Layer check",192,192)
+        val b=Bitmap.createBitmap(192,192,Bitmap.Config.ARGB_8888)
+        val vm=BrushShaderVM()
+        val ink=Color.rgb(35,78,224)
+        val t=.65f
+        try{
+            doc.book.paper.visible=false
+            doc.book.labels[2]="Foreground"
+            doc.active.label=3
+            doc.ensureCanvasBitmap()
+            check(doc.beginPaint(true,false))
+            doc.temporalStrokes.add(sample(MotionSet.codes[2],12).copy(color=ink))
+            doc.frame(b,t,vm)
+            val pixels=IntArray(192*192)
+            b.getPixels(pixels,0,192,0,0,192,192)
+            val k=pixels.indexOfFirst{Color.alpha(it)>140}
+            check(k>=0)
+            val x=k%192;val y=k/192
+            check(Color.blue(pixels[k])>200)
+            check(doc.beginPaint(false,false))
+            doc.history.disc(x.toFloat(),y.toFloat(),2f)
+            doc.canvasBitmap!!.setPixel(x,y,Color.RED)
+            fun pixel():Int{doc.frame(b,t,vm);return b.getPixel(x,y)}
+            check(pixel()==Color.RED)
+            check(doc.undo() && pixel()==pixels[k] && doc.redo() && pixel()==Color.RED)
+            doc.active.preserve=true
+            check(!doc.beginPaint(false,true))
+            check(doc.beginPaint(false,false))
+            doc.raster().drawColor(Color.GREEN)
+            check(pixel()==Color.GREEN && b.getPixel(191,191)==0)
+            doc.active.preserve=false
+            check(doc.beginPaint(false,true))
+            doc.canvasBitmap!!.setPixel(x,y,Color.WHITE)
+            check(pixel()==0)
+            check(doc.undo() && pixel()==Color.GREEN)
+            check(doc.addLayer() && doc.book.index==1 && pixel()==Color.GREEN)
+            doc.active.name="Overlay"
+            doc.canvasBitmap!!.setPixel(x,y,Color.BLUE)
+            check(pixel()==Color.BLUE)
+            doc.active.shown=false
+            check(!doc.beginPaint(false,false) && pixel()==Color.GREEN)
+            ProjectReader.saveBook(tmp,b,doc,t)
+            val loaded=ProjectReader.decode(tmp)
+            val copy=SketchProjectState("Copy",192,192)
+            copy.book=checkNotNull(loaded.book)
+            check(copy.book.layers.size==2 && copy.book.index==1 && !copy.active.shown)
+            check(copy.active.name=="Overlay" && copy.book.layers.first().label==3 && copy.book.labels[2]=="Foreground")
+            check(copy.book.tracks().single().color==ink && !copy.book.paper.visible)
+            val second=copy.compositeBuffer()
+            copy.frame(second,t,vm)
+            check(second.sameAs(b))
+            copy.releaseAll()
+            RandomAccessFile(tmp,"rw").use{it.seek(it.length()-16);it.writeLong(-1)}
+            val damaged=ProjectReader.decode(tmp,logFailure=false)
+            check(damaged.book==null && damaged.strokes.isEmpty() && damaged.bitmap.getPixel(x,y)==Color.GREEN)
+            damaged.bitmap.recycle()
+        }finally{b.recycle();doc.releaseAll()}
+    }
+
     fun run(ctx:Context,deep:Boolean):String {
         var passed=0;var failed=0
         fun test(label:String,f:()->Unit){
@@ -40,6 +100,7 @@ internal object DiagnosticsTests {
         val codes=codes()
         val tmp=File.createTempFile("check-", ".tif",ctx.cacheDir)
         try{
+            test("Layer order, lock, undo and TIFF"){layerProbe(tmp)}
             test("history"){
                 p.pushUndoSnapshot();p.history.disc(10f,20f,10f)
                 b.setPixel(10,20,Color.BLUE)
@@ -71,15 +132,15 @@ internal object DiagnosticsTests {
                 }
                 RunLog.event("TEST ${catalog.size} tools calls=${q.batches} stamps=${q.dabs} us=${q.nanos/1000}")
             }
-            test("built-in motion"){check(codes.size==8)}
-            val tracks=(listOf("")+codes).map{sample(it,if(deep)96 else 12)}
+            test("built-in motion"){check(codes.size==8 && MotionSet.codes.distinct().size==30)}
+            val tracks=MotionSet.codes.map{sample(it,if(deep)96 else 12)}
             for((index,st) in tracks.withIndex())test("motion $index"){
                 check(st.kernel==index)
                 out.eraseColor(0)
                 vm.motion.render(Canvas(out),null,listOf(st),b,.65f)
                 val data=IntArray(192*192);out.getPixels(data,0,192,0,0,192,192)
                 check(data.any{it!=0})
-                if(deep && index>0){
+                if(deep && index in 1..8){
                     out.eraseColor(0)
                     vm.motion.render(Canvas(out),null,listOf(st.copy(vmCode=st.vmCode+" ")),b,.65f)
                     val ref=IntArray(data.size);out.getPixels(ref,0,192,0,0,192,192)
@@ -129,11 +190,14 @@ internal object DiagnosticsTests {
                     ProjectStorageManager.encodeHighBitrateVideo(ctx,"check",192,192,b,tracks,Color.WHITE,
                         0f,.5f,web,{_,_->},true).getOrThrow()
                 }
-                // Configure the phone's actual portrait resolution without publishing a video.
-                test("screen-size MP4"){
+                for(web in listOf(false,true)) test(if(web)"screen-size WebM" else "screen-size MP4"){
                     val (w,h)=SketchProjectState.getHardwareScreenResolution(ctx)
-                    val target=VideoTarget.start(false,w,h)
-                    try{target.codec.stop()}finally{target.codec.release();target.surface.release()}
+                    val doc=SketchProjectState("Probe",w,h)
+                    try{
+                        doc.temporalStrokes.add(tracks.first())
+                        ProjectStorageManager.encodeHighBitrateVideo(ctx,"probe",w,h,doc.ensureCanvasBitmap(),doc.temporalStrokes,
+                            Color.WHITE,0f,.1f,web,{_,_->},true,doc).getOrThrow()
+                    }finally{doc.releaseAll()}
                 }
             }
         }finally{tmp.delete();out.recycle();p.releaseAll()}

@@ -225,14 +225,14 @@ object ProjectStorageManager {
             val outBmp = Bitmap.createBitmap(exactW, exactH, Bitmap.Config.ARGB_8888)
             try {
             val vm = BrushShaderVM()
-            renderCompositeFrame(outBmp, layerBmp, temporalStrokesSnapshot, paperColor, snapshotTimeSec, vm)
+            project.frame(outBmp,snapshotTimeSec,vm,tint=paperColor)
             val savedPngLocation = saveImageToMediaStoreOrDisk(
                 context, outBmp, finalName, "png", "image/png", Bitmap.CompressFormat.PNG, 100
             )
             val tiffDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "Projects")
             if (!tiffDir.exists()) tiffDir.mkdirs()
             val tiffFile = File(tiffDir, "$finalName.tif")
-            ProjectReader.save(tiffFile,outBmp,layerBmp,temporalStrokesSnapshot,snapshotTimeSec)
+            ProjectReader.saveBook(tiffFile,outBmp,project,snapshotTimeSec,paperColor)
             val savedTiffLocation = saveTiffToPublicStorage(context, tiffFile, "$finalName.tif")
             Result.success("$savedPngLocation + $savedTiffLocation")
             } finally { outBmp.recycle() }
@@ -256,14 +256,14 @@ object ProjectStorageManager {
             val outBmp = Bitmap.createBitmap(exactW, exactH, Bitmap.Config.ARGB_8888)
             try {
             val vm = BrushShaderVM()
-            renderCompositeFrame(outBmp, layerBmp, temporalStrokesSnapshot, paperColor, snapshotTimeSec, vm)
+            project.frame(outBmp,snapshotTimeSec,vm,formatCode.uppercase() in listOf("JPG","JPEG"),paperColor)
             val loc = when (formatCode.uppercase()) {
                 "JPG", "JPEG" -> saveImageToMediaStoreOrDisk(
                     context, outBmp, safeBase, "jpg", "image/jpeg", Bitmap.CompressFormat.JPEG, 96
                 )
                 "TIF", "TIFF" -> {
                     val tiffBytes = File(context.cacheDir, "export_${System.currentTimeMillis()}.tif")
-                    FileOutputStream(tiffBytes).use { fos -> writeSketchbookTiff(outBmp, fos, exactW, exactH) }
+                    ProjectReader.saveBook(tiffBytes,outBmp,project,snapshotTimeSec,paperColor)
                     val resLoc = saveTiffToPublicStorage(context, tiffBytes, "$safeBase.tif")
                     tiffBytes.delete()
                     resLoc
@@ -295,15 +295,15 @@ object ProjectStorageManager {
             when (format) {
                 AnimatedExportFormat.MP4_HIGH_BITRATE -> encodeHighBitrateVideo(
                     context, safeBase, srcW, srcH, layerBmp, temporalStrokesSnapshot,
-                    paperColor, startTimeSec, clampedDuration, isWebm = false, onProgress = onProgress
+                    paperColor, startTimeSec, clampedDuration, isWebm = false, onProgress = onProgress,project=project
                 )
                 AnimatedExportFormat.WEBM_HIGH_BITRATE -> encodeHighBitrateVideo(
                     context, safeBase, srcW, srcH, layerBmp, temporalStrokesSnapshot,
-                    paperColor, startTimeSec, clampedDuration, isWebm = true, onProgress = onProgress
+                    paperColor, startTimeSec, clampedDuration, isWebm = true, onProgress = onProgress,project=project
                 )
                 AnimatedExportFormat.GIF_LOOP -> encodeAnimatedGif(
                     context, safeBase, srcW, srcH, layerBmp, temporalStrokesSnapshot,
-                    paperColor, startTimeSec, clampedDuration, onProgress = onProgress
+                    paperColor, startTimeSec, clampedDuration, onProgress = onProgress,project=project
                 )
             }
         } catch (_: OutOfMemoryError) {
@@ -317,85 +317,103 @@ object ProjectStorageManager {
         context: Context, baseName: String, srcW: Int, srcH: Int, layerBmp: Bitmap,
         temporalStrokes: List<TemporalAnimatedStroke>, paperColor: Int,
         startTimeSec: Float, durationSec: Float, isWebm: Boolean,
-        onProgress: (Float, String) -> Unit, verifyOnly:Boolean=false
+        onProgress: (Float, String) -> Unit, verifyOnly:Boolean=false,project:SketchProjectState?=null
     ): Result<String> {
         val ext = if (isWebm) "webm" else "mp4"
         val outMime = if (isWebm) "video/webm" else "video/mp4"
         val tempFile = File(context.cacheDir, "anim_export_${System.currentTimeMillis()}.$ext")
 
         val vidW=srcW;val vidH=srcH
-        val (enc,inputSurface,fps,targetBitrate)=VideoTarget.start(isWebm,srcW,srcH)
+        val (enc,inputSurface,fps,targetBitrate)=try{VideoTarget.start(isWebm,srcW,srcH)}catch(e:Exception){
+            val w=max(16,srcW+(srcW and 1))
+            val h=max(16,srcH+(srcH and 1))
+            val frames=max(1,(durationSec*60).roundToInt())
+            val vm=BrushShaderVM()
+            try{
+                SoftMovie.encode(tempFile,isWebm,w,h,frames,onProgress){target,i->
+                    val t=startTimeSec+i/60f
+                    if(project!=null)project.frame(target,t,vm,true,paperColor)
+                    else renderCompositeFrame(target,layerBmp,temporalStrokes,paperColor,t,vm)
+                }
+                if(verifyOnly)return Result.success("verified")
+                val path=saveVideoToMediaStoreOrDisk(context,tempFile,"$baseName.$ext",outMime)
+                return Result.success("$path ($w × $h • 60 fps)")
+            }finally{tempFile.delete()}
+        }
         var pendingMuxer: MediaMuxer?=null
         var pendingEgl: EglBitmapSurfaceRenderer?=null
         var pendingBase: Bitmap?=null
         try {
-        val muxerFormat = if (isWebm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-        val muxer = MediaMuxer(tempFile.absolutePath, muxerFormat).also { pendingMuxer=it }
-        var trackIndex = -1
-        var muxerStarted = false
-        var lastWrittenPtsUs = -1L
-        val bufferInfo = MediaCodec.BufferInfo()
+            val muxerFormat = if (isWebm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            val muxer = MediaMuxer(tempFile.absolutePath, muxerFormat).also { pendingMuxer=it }
+            var trackIndex = -1
+            var muxerStarted = false
+            var lastWrittenPtsUs = -1L
+            val bufferInfo = MediaCodec.BufferInfo()
 
-        fun drainEncoder(endOfStream: Boolean) {
-            if (endOfStream) {
-                enc.signalEndOfInputStream()
-            }
-            val timeoutUs = if (endOfStream) 5_000L else 0L
-            var eosRetries = 0
-            while (true) {
-                val outStatus = enc.dequeueOutputBuffer(bufferInfo, timeoutUs)
-                if (outStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (!endOfStream) break
-                    eosRetries++
-                    check(eosRetries <= 800) { "Encoder did not finish" }
-                } else if (outStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    if (!muxerStarted) {
-                        trackIndex = muxer.addTrack(enc.outputFormat)
-                        muxer.start()
-                        muxerStarted = true
-                    }
-                } else if (outStatus >= 0) {
-                    val encodedData = enc.getOutputBuffer(outStatus)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) bufferInfo.size = 0
-                    if (bufferInfo.size > 0 && muxerStarted && encodedData != null) {
-                        if (bufferInfo.presentationTimeUs <= lastWrittenPtsUs) {
-                            bufferInfo.presentationTimeUs = lastWrittenPtsUs + (1_000_000L / fps.toLong())
+            fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) {
+                    enc.signalEndOfInputStream()
+                }
+                val timeoutUs = if (endOfStream) 5_000L else 0L
+                var eosRetries = 0
+                while (true) {
+                    val outStatus = enc.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                    if (outStatus == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                        if (!endOfStream) break
+                        eosRetries++
+                        check(eosRetries <= 800) { "Encoder did not finish" }
+                    } else if (outStatus == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (!muxerStarted) {
+                            trackIndex = muxer.addTrack(enc.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
                         }
-                        lastWrittenPtsUs = bufferInfo.presentationTimeUs
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        muxer.writeSampleData(trackIndex, encodedData, bufferInfo)
+                    } else if (outStatus >= 0) {
+                        val encodedData = enc.getOutputBuffer(outStatus)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) bufferInfo.size = 0
+                        if (bufferInfo.size > 0 && muxerStarted && encodedData != null) {
+                            if (bufferInfo.presentationTimeUs <= lastWrittenPtsUs) {
+                                bufferInfo.presentationTimeUs = lastWrittenPtsUs + (1_000_000L / fps.toLong())
+                            }
+                            lastWrittenPtsUs = bufferInfo.presentationTimeUs
+                            encodedData.position(bufferInfo.offset)
+                            encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                            muxer.writeSampleData(trackIndex, encodedData, bufferInfo)
+                        }
+                        enc.releaseOutputBuffer(outStatus, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                     }
-                    enc.releaseOutputBuffer(outStatus, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 }
             }
-        }
 
-        val vm = BrushShaderVM()
-        for (ts in temporalStrokes) {
-            if (ts.kernel < 0) vm.getCompiledProgram(ts.vmCode)
-        }
+            val vm = BrushShaderVM()
+            for (ts in temporalStrokes) {
+                if (ts.kernel < 0) vm.getCompiledProgram(ts.vmCode)
+            }
 
-        val eglHelper = EglBitmapSurfaceRenderer(inputSurface, vidW, vidH, layerBmp.width, layerBmp.height).also { pendingEgl=it }
-        val staticBaseBmp = createPrebakedStaticBitmap(vidW, vidH, layerBmp, paperColor).also { pendingBase=it }
-        val gpuBatcher = GpuShapeBatcher(65536).apply {
-            onFlushCallback = { batch -> eglHelper.drawGpuShapeBatch(batch) }
-        }
+            val eglHelper = EglBitmapSurfaceRenderer(inputSurface, vidW, vidH, layerBmp.width, layerBmp.height).also { pendingEgl=it }
+            val staticBaseBmp = createPrebakedStaticBitmap(vidW, vidH, layerBmp, paperColor).also { pendingBase=it }
+            val gpuBatcher = GpuShapeBatcher(65536).apply {
+                onFlushCallback = { batch -> eglHelper.drawGpuShapeBatch(batch) }
+            }
 
-        val totalFrames = (fps * durationSec).roundToInt().coerceAtLeast(1)
-        val mbpsStr = String.format("%.0f Mbps", targetBitrate / 1_000_000f)
-        val durLabel = if (durationSec % 1f == 0f) String.format("%.0fs", durationSec) else String.format("%.1fs", durationSec)
+            val totalFrames = (fps * durationSec).roundToInt().coerceAtLeast(1)
+            val mbpsStr = String.format(java.util.Locale.ROOT,"%.0f Mbps", targetBitrate / 1_000_000f)
+            val durLabel = if (durationSec % 1f == 0f) String.format(java.util.Locale.ROOT,"%.0fs", durationSec) else String.format(java.util.Locale.ROOT,"%.1fs", durationSec)
 
-            eglHelper.uploadBaseTextureOnce(staticBaseBmp)
-            staticBaseBmp.recycle()
+            if(project==null)eglHelper.uploadTexture(staticBaseBmp)
 
             for (f in 0 until totalFrames) {
                 val tSec = startTimeSec + f.toFloat() / fps.toFloat()
                 val ptsNs = f.toLong() * 1_000_000_000L / fps.toLong()
 
+                if(project!=null){
+                    project.frame(staticBaseBmp,tSec,vm,true,paperColor)
+                    eglHelper.uploadTexture(staticBaseBmp)
+                }
                 eglHelper.beginGpuFrame()
-                if (temporalStrokes.isNotEmpty()) {
+                if (project==null && temporalStrokes.isNotEmpty()) {
                     gpuBatcher.reset(isErase = false)
                     UnifiedBrushRenderer.renderTemporalStrokesGpu(
                         gpuBatcher = gpuBatcher,
@@ -450,7 +468,7 @@ object ProjectStorageManager {
     private fun encodeAnimatedGif(
         context: Context, baseName: String, srcW: Int, srcH: Int, layerBmp: Bitmap,
         temporalStrokes: List<TemporalAnimatedStroke>, paperColor: Int,
-        startTimeSec: Float, durationSec: Float, onProgress: (Float, String) -> Unit
+        startTimeSec: Float, durationSec: Float, onProgress: (Float, String) -> Unit,project:SketchProjectState
     ): Result<String> {
         val maxGifDim = 640
         val scale = min(1.0f, maxGifDim.toFloat() / max(srcW, srcH).toFloat())
@@ -462,7 +480,7 @@ object ProjectStorageManager {
         val tempFile = File(context.cacheDir, "anim_gif_${System.currentTimeMillis()}.gif")
 
         try {
-            writeGif(tempFile,gifW,gifH,totalFrames,delayCs,layerBmp,temporalStrokes,paperColor,startTimeSec,fps,onProgress)
+            writeGif(tempFile,gifW,gifH,totalFrames,delayCs,layerBmp,temporalStrokes,paperColor,startTimeSec,fps,project,onProgress)
             val savedPath = saveRawFileToPictures(context, tempFile, "$baseName.gif", "image/gif")
             return Result.success("$savedPath (${gifW}×${gifH} Loop GIF)")
         } finally { tempFile.delete() }
@@ -470,7 +488,7 @@ object ProjectStorageManager {
 
     internal fun writeGif(tempFile:File,gifW:Int,gifH:Int,totalFrames:Int,delayCs:Int,layerBmp:Bitmap,
                           temporalStrokes:List<TemporalAnimatedStroke>,paperColor:Int,startTimeSec:Float,
-                          fps:Int,onProgress:(Float,String)->Unit) {
+                          fps:Int,project:SketchProjectState?=null,onProgress:(Float,String)->Unit) {
         val warmupVm = BrushShaderVM()
         for (ts in temporalStrokes) {
             if (ts.kernel < 0) warmupVm.getCompiledProgram(ts.vmCode)
@@ -531,7 +549,7 @@ object ProjectStorageManager {
                         val slot = slots[w]
                         tasks.add(Callable {
                             val tSec = startTimeSec + frameIdx.toFloat() / fps.toFloat()
-                            renderFrameWithPrebakedBase(
+                            if(project!=null)project.frame(slot.bmp,tSec,slot.vm,true,paperColor) else renderFrameWithPrebakedBase(
                                 slot.bmp, slot.canvas, slot.baseSlice, layerBmp,
                                 temporalStrokes, paperColor, tSec, slot.vm
                             )
@@ -778,9 +796,14 @@ object ProjectStorageManager {
             return sh
         }
 
-        fun uploadBaseTextureOnce(bmp: Bitmap) {
+        private var textureReady=false
+        fun uploadTexture(bmp: Bitmap) {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+            if(textureReady)GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D,0,0,0,bmp)
+            else {
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+                textureReady=true
+            }
         }
 
         fun beginGpuFrame() {
@@ -877,6 +900,7 @@ object ProjectStorageManager {
     }
 
     private fun saveTiffToPublicStorage(context: Context, srcFile: File, fileName: String): String {
+        StudioShare.write(context,fileName,"image/tiff"){out->srcFile.inputStream().use{it.copyTo(out)}}?.let{return it}
         var savedLoc = ""
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
@@ -949,6 +973,7 @@ object ProjectStorageManager {
         quality: Int
     ): String {
         val fileName = "$baseName.$ext"
+        StudioShare.write(context,fileName,mimeType){out->check(bmp.compress(format,quality,out))}?.let{return it}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
@@ -988,6 +1013,7 @@ object ProjectStorageManager {
     }
 
     private fun saveRawFileToPictures(context: Context, srcFile: File, fileName: String, mimeType: String): String {
+        StudioShare.write(context,fileName,mimeType){out->srcFile.inputStream().use{it.copyTo(out)}}?.let{return it}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
@@ -1024,6 +1050,7 @@ object ProjectStorageManager {
     }
 
     private fun saveVideoToMediaStoreOrDisk(context: Context, srcFile: File, fileName: String, mimeType: String): String {
+        StudioShare.write(context,fileName,mimeType){out->srcFile.inputStream().use{it.copyTo(out)}}?.let{return it}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {

@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
 
     companion object {
         private const val REQ_IMPORT_IMAGE = 1001
+        private const val REQ_IMPORT_LAYER = 1002
         private const val REQ_STORAGE_PERM = 1002
     }
 
@@ -185,21 +186,23 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
         }
     }
 
-    override fun onRequestImportImage() {
+    override fun onRequestImportImage()=showPicker(REQ_IMPORT_IMAGE)
+    internal fun importLayer()=showPicker(REQ_IMPORT_LAYER)
+    private fun showPicker(request:Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
         try {
             @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQ_IMPORT_IMAGE)
+            startActivityForResult(intent, request)
         } catch (err: Exception) {
             RunLog.error("picker",err)
             val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
                 type = "*/*"
             }
             @Suppress("DEPRECATION")
-            runCatching { startActivityForResult(Intent.createChooser(fallback, "Import Image as Project"), REQ_IMPORT_IMAGE) }
+            runCatching { startActivityForResult(Intent.createChooser(fallback, "Import image"), request) }
                 .onFailure { RunLog.error("picker_fallback",it);workspaceView.showBanner("File picker unavailable") }
         }
     }
@@ -207,7 +210,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_IMPORT_IMAGE && resultCode == Activity.RESULT_OK) {
+        if ((requestCode == REQ_IMPORT_IMAGE || requestCode==REQ_IMPORT_LAYER) && resultCode == Activity.RESULT_OK) {
             val uri: Uri = data?.data ?: return
             val view=workspaceView
             if(view.isSavingInProgress)return
@@ -226,7 +229,10 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
                 runOnUiThread {
                     view.isSavingInProgress=false;view.invalidate()
                     if(isFinishing || isDestroyed)result.getOrNull()?.second?.bitmap?.recycle()
-                    else result.onSuccess{(name,data)->view.installImported(data,name)}
+                    else result.onSuccess{(name,data)->
+                        if(requestCode==REQ_IMPORT_LAYER)view.studio.insertImage(data,name)
+                        else view.installImported(data,name)
+                    }
                         .onFailure{view.showBanner(if(it is OutOfMemoryError)"Insufficient memory to import" else "Invalid or unsupported image • see Preferences")}
                 }
             },"ImageImport").start()
@@ -272,6 +278,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
             workspaceView.invalidate()
             return
         }
+        if(workspaceView.studio.open){workspaceView.studio.toggle();return}
         super.onBackPressed()
     }
 }

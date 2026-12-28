@@ -503,7 +503,7 @@ class ModCoreEngine(private val context: Context, private val onStateChanged: ()
         }
 
         for (fn in getActiveFunctions("canvas_hud")) {
-            val mpx = String.format("%.2fMpx", project.calcMegapixels())
+            val mpx = String.format(java.util.Locale.ROOT,"%.2fMpx", project.calcMegapixels())
             val maxL = SketchProjectState.calculateMaxLayers(project.width, project.height)
             val info = "${project.name} | ${project.width}x${project.height} | $mpx | L$maxL"
             overlayPaint.style = Paint.Style.FILL

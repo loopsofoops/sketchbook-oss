@@ -19,8 +19,10 @@ internal object VideoTarget {
             try {
                 val caps=info.getCapabilitiesForType(mime)
                 val v=caps.videoCapabilities?:continue
-                if(!v.isSizeSupported(w,h)||!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)){
-                    if(rate==60)RunLog.event("codec skip ${info.name} ${w}x$h align=${v.widthAlignment}x${v.heightAlignment}")
+                val size=v.isSizeSupported(w,h)
+                val acceptsSurface=caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                if(!size || !acceptsSurface){
+                    if(rate==60)RunLog.event("codec skip ${info.name} ${w}x$h size=$size surface=$acceptsSurface align=${v.widthAlignment}x${v.heightAlignment}")
                     continue
                 }
                 if(!v.areSizeAndRateSupported(w,h,rate.toDouble()) && rate!=24)continue

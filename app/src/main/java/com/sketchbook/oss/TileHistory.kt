@@ -11,7 +11,8 @@ internal class TileHistory(private val project: SketchProjectState) {
 
     private class Tile(val bounds: Rect, val pixels: Bitmap)
 
-    private class Change(var strokes: List<TemporalAnimatedStroke>, tileCount: Int) {
+    private class Change(var book:Book, tileCount: Int) {
+        var target:Bitmap?=null
         val captured = BooleanArray(tileCount)
         val tiles = ArrayList<Tile>()
         var bytes = 0L
@@ -55,12 +56,23 @@ internal class TileHistory(private val project: SketchProjectState) {
         // Only the newly appended stroke may be edited. Earlier nodes are immutable.
         val change =
             Change(
-                project.temporalStrokes.toList(),
+                project.book.snapshot(),
                 ((b.width + 255) / SIDE) * ((b.height + 255) / SIDE),
             )
         undo.addLast(change)
         recording = change
         while (undo.size > 96) discard(undo.removeFirst())
+        // Bound the extra bitmaps held only by old layer operations.
+        val seen=HashSet<Bitmap>()
+        var total=0L
+        for(i in undo.lastIndex downTo 0){
+            for(layer in undo[i].book.layers)for(pass in layer.passes)
+                pass.pixels?.let{if(seen.add(it))total+=it.allocationByteCount}
+            if(total>maxOf(256L shl 20,project.book.bytes()+(64L shl 20))){
+                repeat(i+1){discard(undo.removeFirst())}
+                break
+            }
+        }
     }
 
     fun disc(x: Float, y: Float, r: Float) = touch(x - r, y - r, x + r, y + r)
@@ -71,6 +83,7 @@ internal class TileHistory(private val project: SketchProjectState) {
     fun touch(left: Float, top: Float, right: Float, bottom: Float) {
         val change = recording ?: return
         val b = project.canvasBitmap ?: return
+        change.target=b
         val w = b.width
         val h = b.height
         if (right < -2f || bottom < -2f || left >= w + 2f || top >= h + 2f) return
@@ -120,8 +133,8 @@ internal class TileHistory(private val project: SketchProjectState) {
         val from = if (back) undo else redo
         val to = if (back) redo else undo
         val change = from.lastOrNull() ?: return false
-        val b = project.ensureCanvasBitmap()
-        val current = project.temporalStrokes.toList()
+        val b = change.target
+        val current = project.book.snapshot()
         if (change.tiles.isNotEmpty() && scratch == null) {
             scratch =
                 try {
@@ -131,16 +144,15 @@ internal class TileHistory(private val project: SketchProjectState) {
                 }
         }
         recording = null
-        for (tile in change.tiles) {
+        if(b!=null)for (tile in change.tiles) {
             area.set(0, 0, tile.bounds.width(), tile.bounds.height())
             val swap = checkNotNull(scratch)
             copy(b, tile.bounds, swap, area)
             copy(tile.pixels, area, b, tile.bounds)
             copy(swap, area, tile.pixels, area)
         }
-        project.temporalStrokes.clear()
-        project.temporalStrokes.addAll(change.strokes)
-        change.strokes = current
+        project.book=change.book
+        change.book=current
         to.addLast(from.removeLast())
         project.isDirty = true
         return true

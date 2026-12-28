@@ -113,7 +113,7 @@ class UpgradeTest {
             RunLog.menu(activity,view)
             val first=checkNotNull(ShadowAlertDialog.getLatestAlertDialog())
             val items=first.listView
-            check(items.count==6)
+            check(items.count==7)
             items.performItemClick(null,0,0L)
             for(i in 1..200) {
                 Shadows.shadowOf(Looper.getMainLooper()).idle()

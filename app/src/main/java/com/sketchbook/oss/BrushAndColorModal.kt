@@ -1,4 +1,5 @@
 package com.sketchbook.oss
+import android.graphics.Typeface
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -27,7 +28,53 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     val brushSets: MutableList<SketchBrushSet> = DefaultBrushCatalog.createDefaultSets()
     var selectedSetIndex: Int = 0
     var selectedBrushIndex: Int = 14 // "Duplicate" in Basic set by default
-    val colorState = ColorStudioState()
+    private val brushColor=ColorStudioState()
+    private val paperColor=ColorStudioState()
+    internal var editingPaper=false
+    private var paperTouched=false
+    val colorState get()=if(editingPaper)paperColor else brushColor
+    internal fun paperMenu(){
+        hostView.stopAgents()
+        editingPaper=true;paperTouched=false;paperColor.topTabIndex=0
+        val p=hostView.project.book.paper
+        paperColor.setFromColorInt(if(p.custom)p.color else hostView.modEngine.resolveUiPalette().paperTint,true)
+        if(!p.visible){changePaper();p.visible=true}
+        subOverlay=BrushSubOverlay.NONE
+        hostView.popupState=TopPopupState.COLOR_MENU
+        hostView.invalidate()
+    }
+    private fun changePaper(){
+        if(!paperTouched){hostView.project.pushUndoSnapshot();paperTouched=true}
+        hostView.project.isDirty=true
+    }
+    internal fun syncPaper(){
+        if(!editingPaper)return
+        val p=hostView.project.book.paper
+        if(paperColor.currentColor!=(if(p.custom)p.color else hostView.modEngine.resolveUiPalette().paperTint)){
+            changePaper();p.color=paperColor.currentColor;p.custom=true
+        }
+        if(hostView.popupState!=TopPopupState.COLOR_MENU && !hostView.picking)editingPaper=false
+    }
+    private val previewVM by lazy{BrushShaderVM()}
+    private fun sampleMotion(c:Canvas,box:RectF,brush:SketchBrushItem,color:Int,icon:Boolean){
+        val time=if(icon) .32f else (System.nanoTime()%3600000000000L)*1e-9f
+        val s=TemporalAnimatedStroke(color,brush.modParams["speed"]?.toFloatOrNull()?:3.8f,
+            box.height()*.095f,2,0f,brush.modParams["code"]?:"")
+        val count=if(icon)if(s.kernel==1 || s.kernel==3)10 else 1 else (1200f/brush.spacing.coerceAtLeast(10f)).toInt().coerceIn(6,96)
+        val size=if(icon)box.width()*.305f else min(box.height()*.25f,brush.size*box.width()/2100f)
+        for(i in 0 until count){
+            val z=if(count==1).5f else i.toFloat()/(count-1)
+            val x=box.centerX()+(z-.5f)*box.width()*.77f
+            val y=box.centerY()+sin(z*6.283185f)*box.height()*.165f
+            val a=if(count==1)0f else atan2(cos(z*6.283185f)*box.height(),box.width()*.77f)
+            val alpha=if(icon)255 else (brush.opacity*2.55f).toInt().coerceIn(8,255)
+            s.nodes.add(TemporalDabNode(x,y,-sin(a),cos(a),size*(.46f+.54f*sin(z*3.14159f)),alpha,i*.35f,cos(a),sin(a),a*57.2958f,1f,i))
+        }
+        c.save();c.clipRect(box);previewVM.motion.render(c,null,listOf(s),null,time);c.restore()
+    }
+    private val portraits=BrushPortraits()
+    private val motionIcons=mutableMapOf<Int,Bitmap>()
+
 
     var brushTopTab: BrushModalTopTab = BrushModalTopTab.LIBRARY_GRID
     var settingsSubTab: BrushSettingsSubTab = BrushSettingsSubTab.BASIC
@@ -282,36 +329,10 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             colorState.currentColor
         }
 
-        if (brush.modMode == "time_animated") {
-            val timeNow = (System.nanoTime() / 1_000_000_000.0).toFloat()
-            val spd = brush.modParams["speed"]?.toFloatOrNull() ?: 3.8f
-            val wv = (brush.modParams["wave"]?.toFloatOrNull() ?: 14f) * sx * 0.45f
-            val hShift = brush.modParams["hue_shift"]?.toFloatOrNull() ?: 45f
-            val baseHsl = ColorStudioState.colorToHsl(drawColor)
-            val stepPx = max(3f * sx, brush.size * 0.35f * sx * (brush.spacing / 50f).coerceIn(0.12f, 2.0f))
-            var d = 0f
-            var idx = 0
-            while (d <= spanW) {
-                val t = d / spanW
-                val x = startX + d
-                val y = cy + sin(t * Math.PI * 2.0 + Math.PI * 0.9).toFloat() * amp + sin(timeNow * spd + idx * 0.35f) * wv
-                val pNorm = sin(t * Math.PI).toFloat().coerceIn(0.12f, 1.0f)
-                val sizePress = (brush.sizeLightPressure + (brush.sizeHeavyPressure - brush.sizeLightPressure) * pNorm) / 100f
-                val opacPress = (brush.opacityLightPressure + (brush.opacityHeavyPressure - brush.opacityLightPressure) * pNorm) / 100f
-                val rad = (brush.size * 0.35f * sx * sizePress).coerceIn(2f * sx, rect.height() * 0.40f)
-                val alpha = ((brush.opacity / 100f) * opacPress * 255f).roundToInt().coerceIn(8, 255)
-                val shiftedHue = (baseHsl[0] + sin(timeNow * 2f + idx * 0.3f) * hShift + 360f) % 360f
-                val glowCol = ColorStudioState.hslToColor(shiftedHue, baseHsl[1].coerceAtLeast(0.75f), baseHsl[2].coerceIn(0.35f, 0.7f))
-                previewPaint.color = Color.argb((alpha * 0.28f).toInt().coerceAtLeast(6), Color.red(glowCol), Color.green(glowCol), Color.blue(glowCol))
-                canvas.drawCircle(x, y, rad * 1.7f, previewPaint)
-                previewPaint.color = Color.argb(alpha, 255, 255, 255)
-                canvas.drawCircle(x, y, rad * 0.42f, previewPaint)
-                d += stepPx
-                idx++
-            }
+        if ((brush.modMode=="time_animated" || brush.modMode=="vm_anim") && MotionPrograms.lookup(brush.modParams["code"]?:"")>=0){
+            sampleMotion(canvas,rect,brush,drawColor,false)
             hostView.postInvalidateOnAnimation()
-            canvas.restore()
-            return
+            canvas.restore();return
         }
 
         val previewBrush = brush.copy(size = (brush.size * 0.55f * sx).coerceIn(2f * sx, rect.height() * 0.78f))
@@ -661,7 +682,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 canvas, left, right, syCur, sx, sy,
                 id = "SLIDER_BASIC_SIZE",
                 label = "Size",
-                valueStr = String.format("%.1f", brush.size),
+                valueStr = String.format(java.util.Locale.ROOT,"%.1f", brush.size),
                 fraction = ((brush.size - 1f) / 299f).coerceIn(0f, 1f)
             )
             strokePaint.color = Color.rgb(38, 38, 38)
@@ -864,6 +885,42 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     // ==========================================================================
     // 1-TO-1 SKETCHBOOK COLOR MENU (115958.jpg)
     // ==========================================================================
+    private fun paperOptions(c:Canvas,x:Float,y:Float,right:Float,bottom:Float,sx:Float,sy:Float){
+        val p=hostView.project.book.paper
+        val w=(right-x-72*sx)/2
+        val text=Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=34*sx;color=Color.WHITE;typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)}
+        val edge=Paint(Paint.ANTI_ALIAS_FLAG).apply{style=Paint.Style.STROKE;strokeWidth=5*sx}
+        c.drawText("Paper",x+24*sx,y+74*sy,text)
+        for((i,name) in Papers.names.withIndex()){
+            val left=x+24*sx+(i%2)*(w+24*sx)
+            val top=y+(108+244*(i/2))*sy
+            val r=RectF(left,top,left+w,top+161*sy)
+            c.save();c.translate(r.left,r.top);c.clipRect(0f,0f,w,r.height())
+            val preview=p.copy(pattern=i,custom=true,color=paperColor.currentColor,pitch=40,strength=max(40,p.strength))
+            Papers.draw(c,preview,w,r.height());c.restore()
+            edge.color=if(i==p.pattern)0xff49a2ff.toInt() else 0xff5a5a5a.toInt()
+            c.drawRect(r,edge);text.color=if(i==p.pattern)edge.color else Color.WHITE
+            c.drawText(name,left+4*sx,r.bottom+47*sy,text)
+            hits.add(ModalHit("PAPER_STYLE",RectF(left,top,r.right,r.bottom+64*sy),i))
+        }
+        fun choices(title:String,offset:Int,id:String,v:Int,values:IntArray){
+            val top=y+offset*sy
+            text.color=Color.WHITE;text.textAlign=Paint.Align.LEFT;c.drawText(title,x+24*sx,top,text)
+            val cell=(right-x-48*sx)/values.size
+            text.textAlign=Paint.Align.CENTER
+            for((i,value) in values.withIndex()){
+                val left=x+24*sx+cell*i
+                val r=RectF(left,top+32*sy,left+cell-8*sx,top+142*sy)
+                fillPaint.color=if(value==v)0xff1479d8.toInt() else 0xff4a4a4a.toInt()
+                c.drawRoundRect(r,12*sx,12*sx,fillPaint)
+                c.drawText(value.toString(),r.centerX(),r.centerY()+12*sy,text)
+                hits.add(ModalHit(id,r,value))
+            }
+        }
+        choices("Spacing  •  px",1380,"PAPER_PITCH",p.pitch,intArrayOf(12,24,40,64,96,144,224))
+        choices("Strength  •  %",1610,"PAPER_INK",p.strength,intArrayOf(5,10,20,35,50,75,100))
+    }
+
     private fun drawColorModalContent(
         canvas: Canvas,
         left: Float,
@@ -877,8 +934,9 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val topTabH = 132f * sy
 
         // 1. Top 3 Tabs (Color Wheel | Swatch Grid | Image Reference Picker)
-        val tabW = panelW / 3f
-        for (i in 0..2) {
+        val tabs=if(editingPaper)2 else 3
+        val tabW = panelW / tabs
+        for (i in 0 until tabs) {
             val tLeft = left + i * tabW
             val tRect = RectF(tLeft, top, tLeft + tabW, top + topTabH)
             fillPaint.color = if (colorState.topTabIndex == i) Color.rgb(20, 120, 216) else Color.rgb(142, 142, 142)
@@ -898,7 +956,8 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         canvas.drawRect(left, bodyTop, right, bottom, fillPaint)
 
         if (colorState.topTabIndex == 1) {
-            drawFullCopicSwatchGridTab(canvas, left, bodyTop, right, bottom, sx, sy)
+            if(editingPaper)paperOptions(canvas,left,bodyTop,right,bottom,sx,sy)
+            else drawFullCopicSwatchGridTab(canvas, left, bodyTop, right, bottom, sx, sy)
             return
         }
 
@@ -966,8 +1025,8 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         // Top-Left Transparent Eraser Button (cx = left+78, cy = bodyTop+380)
         val transCx = left + 78f * sx
         val transCy = bodyTop + 382f * sy
-        drawTransparentEraserButton(canvas, transCx, transCy, 44f * sx, colorState.isColorlessEraser)
-        hits.add(ModalHit("TOGGLE_COLORLESS_ERASER", RectF(transCx - 52f * sx, transCy - 52f * sy, transCx + 52f * sx, transCy + 52f * sy)))
+        if(!editingPaper)drawTransparentEraserButton(canvas, transCx, transCy, 44f * sx, colorState.isColorlessEraser)
+        if(!editingPaper)hits.add(ModalHit("TOGGLE_COLORLESS_ERASER", RectF(transCx - 52f * sx, transCy - 52f * sy, transCx + 52f * sx, transCy + 52f * sy)))
 
         // Top-Right Eyedropper Pipette Button (cx = right-78, cy = bodyTop+380)
         val dropCx = right - 78f * sx
@@ -1022,7 +1081,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         subTextPaint.textAlign = Paint.Align.RIGHT
         canvas.drawText("HEX #", right - 26f * sx, bodyTop + 926f * sy, subTextPaint)
 
-        val hexStr = String.format("%06X", 0xFFFFFF and colorState.currentColor)
+        val hexStr = String.format(java.util.Locale.ROOT,"%06X", 0xFFFFFF and colorState.currentColor)
         textPaint.color = Color.rgb(225, 225, 225)
         textPaint.textSize = 37f * sx
         textPaint.textAlign = Paint.Align.RIGHT
@@ -1543,6 +1602,15 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 hostView.showBanner("Brush Reset to Default")
             }
             // Color Menu Actions
+            "PAPER_STYLE","PAPER_PITCH","PAPER_INK"->{
+                changePaper()
+                val p=hostView.project.book.paper
+                when(hit.id){
+                    "PAPER_STYLE"->p.pattern=hit.arg1
+                    "PAPER_PITCH"->p.pitch=hit.arg1
+                    else->p.strength=hit.arg1
+                }
+            }
             "COLOR_TOP_TAB" -> {
                 if (hit.arg1 == 2) {
                     hostView.popupState = TopPopupState.NONE
@@ -1572,7 +1640,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 hostView.activateOnCanvasEyedropper()
             }
             "EDIT_HEX_COLOR" -> {
-                val curHex = String.format("%06X", 0xFFFFFF and colorState.currentColor)
+                val curHex = String.format(java.util.Locale.ROOT,"%06X", 0xFFFFFF and colorState.currentColor)
                 hostView.showSimpleInputModal("HEX Color (#RRGGBB)", curHex) { input ->
                     val cleaned = input.trim().removePrefix("#")
                     if (cleaned.length == 6) {
@@ -1714,7 +1782,8 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             val bmp = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
             val c = Canvas(bmp)
             c.drawColor(Color.WHITE)
-            drawRealisticBrushIcon(c, RectF(28f, 28f, 228f, 228f), brush.iconStyle, 1.5f)
+            val iconBox=RectF(28f,28f,228f,228f)
+            if(!drawBespokeModBrushIcon(c,iconBox,brush,1.5f))drawRealisticBrushIcon(c,iconBox,brush.iconStyle,1.5f)
             val tmpProj = SketchProjectState(name = "${brush.name}_icon", width = 256, height = 256)
             tmpProj.canvasBitmap = bmp
             val res = ProjectStorageManager.saveProjectToDevice(hostView.context, tmpProj, asCopy = false, paperColor = Color.WHITE)
@@ -1977,6 +2046,21 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
      */
     
     private fun drawBespokeModBrushIcon(c: Canvas, box: RectF, brush: SketchBrushItem, sx: Float): Boolean {
+        if(brush.modParams["icon"]=="studio"){
+            val id=MotionPrograms.lookup(brush.modParams["code"]?:"")
+            val b=motionIcons.getOrPut(id){
+                val bmp=Bitmap.createBitmap(172,172,Bitmap.Config.ARGB_8888)
+                val cv=Canvas(bmp)
+                val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{
+                    shader=LinearGradient(0f,0f,155f,172f,0xff303853.toInt(),0xff101424.toInt(),Shader.TileMode.CLAMP)
+                }
+                cv.drawRoundRect(0f,0f,172f,172f,30f,30f,paint)
+                sampleMotion(cv,RectF(0f,0f,172f,172f),brush,Color.HSVToColor(floatArrayOf((174+id*137)%360f,.54f,1f)),true)
+                bmp
+            }
+            portraits.blit(c,box,b);return true
+        }
+        if(brush.modParams["icon"].isNullOrEmpty() && portraits.draw(c,box,brush.id))return true
         val iconKind = brush.modParams["icon"] ?: ""
         if (iconKind.isEmpty() && brush.modMode != "vm_anim" && brush.modMode != "vm") return false
 

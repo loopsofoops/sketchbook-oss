@@ -75,7 +75,7 @@ object SketchIcons {
             for (col in 0..2) {
                 val x = startX + col * (cell + gap)
                 val y = startY + r * (cell + gap)
-                c.drawRect(x, y, x + cell, y + cell, strokePaint)
+                c.drawRoundRect(x,y,x+cell,y+cell,cell*.22f,cell*.22f,strokePaint)
             }
         }
     }
@@ -148,33 +148,24 @@ object SketchIcons {
     }
 
     fun drawTopIcon7Layers(c: Canvas, cx: Float, cy: Float, u: Float, tint: Int = Color.rgb(108, 108, 108), bgMask: Int = Color.rgb(239, 239, 239)) {
-        val rx = u * 0.25f
-        val ry = u * 0.11f
-
-        val by = cy + u * 0.075f
-        val botPath = Path().apply {
-            moveTo(cx, by - ry)
-            lineTo(cx + rx, by)
-            lineTo(cx, by + ry)
-            lineTo(cx - rx, by)
-            close()
+        val rx=u*.25f
+        val ry=u*.108f
+        val line=Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color=tint;style=Paint.Style.STROKE;strokeJoin=Paint.Join.ROUND
+            strokeCap=Paint.Cap.ROUND;strokeWidth=u*.032f
         }
-        fillPaint.color = tint
-        c.drawPath(botPath, fillPaint)
-
-        val ty = cy - u * 0.065f
-        val topPath = Path().apply {
-            moveTo(cx, ty - ry)
-            lineTo(cx + rx, ty)
-            lineTo(cx, ty + ry)
-            lineTo(cx - rx, ty)
-            close()
+        val top=cy-.105f*u
+        val path=Path().apply{
+            moveTo(cx-rx,top);lineTo(cx,top-ry);lineTo(cx+rx,top);lineTo(cx,top+ry);close()
         }
-        fillPaint.color = bgMask
-        c.drawPath(topPath, fillPaint)
-        strokePaint.color = tint
-        strokePaint.strokeWidth = u * 0.028f
-        c.drawPath(topPath, strokePaint)
+        fillPaint.color=bgMask
+        c.drawPath(path,fillPaint)
+        c.drawPath(path,line)
+        for(i in 1..2){
+            val y=top+i*.105f*u
+            path.rewind();path.moveTo(cx-rx,y);path.lineTo(cx,y+ry);path.lineTo(cx+rx,y)
+            c.drawPath(path,line)
+        }
     }
 
     fun drawTopIcon8Viewfinder(c: Canvas, cx: Float, cy: Float, u: Float, tint: Int = Color.rgb(108, 108, 108)) {

@@ -733,7 +733,7 @@ class BrushShaderVM {
                                     gpuBatcher.addQuad(x0, y0, x1, y1, x2, y2, x3, y3, col, al)
                                 } else if (canvas != null) {
                                     history?.touch(min(min(x0,x1),min(x2,x3)),min(min(y0,y1),min(y2,y3)),max(max(x0,x1),max(x2,x3)),max(max(y0,y1),max(y2,y3)))
-                                if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
+                                    if (lineBatchCount > 0) flushCanvasBatch(canvas, strokePaint, dstOutXfer)
                                     reusablePath.rewind()
                                     reusablePath.moveTo(x0, y0); reusablePath.lineTo(x1, y1)
                                     reusablePath.lineTo(x2, y2); reusablePath.lineTo(x3, y3); reusablePath.close()
