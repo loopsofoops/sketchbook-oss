@@ -278,16 +278,20 @@ class EngineTest {
         check(target.length() > 10000)
         val optionalDir = System.getProperty("sketchbook.test.output")?.let { java.io.File(it) }
         if (optionalDir != null) target.copyTo(java.io.File(optionalDir, "test.gif"), true)
-        val input = javax.imageio.ImageIO.createImageInputStream(target)
-        input.use {
-            val gif = javax.imageio.ImageIO.getImageReaders(it).next()
+        // Android's compile classpath excludes java.desktop. Exercise the JDK decoder at runtime.
+        val io=Class.forName("javax.imageio.ImageIO")
+        val reader=Class.forName("javax.imageio.ImageReader")
+        val input=io.getMethod("createImageInputStream",Any::class.java).invoke(null,target)
+        (input as java.io.Closeable).use {
+            val gif=(io.getMethod("getImageReaders",Any::class.java).invoke(null,input) as Iterator<*>).next()
             try {
-                gif.input = it
-                check(gif.getNumImages(true) == 10)
-                for (i in 0..9) check(gif.read(i).width == 240)
-            } finally {
-                gif.dispose()
-            }
+                reader.getMethod("setInput",Any::class.java).invoke(gif,input)
+                check(reader.getMethod("getNumImages",Boolean::class.javaPrimitiveType).invoke(gif,true)==10)
+                repeat(10){ i ->
+                    val img=reader.getMethod("read",Int::class.javaPrimitiveType).invoke(gif,i)
+                    check(img.javaClass.getMethod("getWidth").invoke(img)==240)
+                }
+            } finally { reader.getMethod("dispose").invoke(gif) }
         }
         target.delete()
         val out = java.io.ByteArrayOutputStream()

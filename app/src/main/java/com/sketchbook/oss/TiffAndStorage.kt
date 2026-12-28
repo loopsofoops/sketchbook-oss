@@ -76,7 +76,7 @@ object ProjectStorageManager {
                     )
                 )
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) { RunLog.error("storage",e) }
         return list
     }
 
@@ -232,7 +232,7 @@ object ProjectStorageManager {
             val tiffDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "Projects")
             if (!tiffDir.exists()) tiffDir.mkdirs()
             val tiffFile = File(tiffDir, "$finalName.tif")
-            FileOutputStream(tiffFile).use { fos -> writeSketchbookTiff(outBmp, fos, exactW, exactH) }
+            ProjectReader.save(tiffFile,outBmp,layerBmp,temporalStrokesSnapshot,snapshotTimeSec)
             val savedTiffLocation = saveTiffToPublicStorage(context, tiffFile, "$finalName.tif")
             Result.success("$savedPngLocation + $savedTiffLocation")
             } finally { outBmp.recycle() }
@@ -313,107 +313,22 @@ object ProjectStorageManager {
         }
     }
 
-    private fun resolveSupportedVideoSize(
-        vc: MediaCodecInfo.VideoCapabilities?, srcW: Int, srcH: Int
-    ): Pair<Int, Int> {
-        val maxCandidates = intArrayOf(1920, 1600, 1440, 1280, 1088, 1080, 960, 720, 640, 480, 360)
-        val wAlign = max(2, vc?.widthAlignment ?: 16)
-        val hAlign = max(2, vc?.heightAlignment ?: 16)
-        val sW = max(1, srcW).toFloat(); val sH = max(1, srcH).toFloat()
-        val maxCodecW = vc?.supportedWidths?.upper ?: 1920
-        val minCodecW = vc?.supportedWidths?.lower ?: 64
-        val maxCodecH = vc?.supportedHeights?.upper ?: 1920
-        val minCodecH = vc?.supportedHeights?.lower ?: 64
-
-        fun alignDim(v: Float, align: Int, minV: Int, maxV: Int): Int {
-            val rounded = (((v / align.toFloat()).roundToInt()) * align).coerceIn(minV, maxV)
-            return (rounded / align) * align
-        }
-
-        for (cap in maxCandidates) {
-            val effMaxW = min(cap, maxCodecW).toFloat()
-            val effMaxH = min(cap, maxCodecH).toFloat()
-            val scale1 = min(1.0f, min(effMaxW / sW, effMaxH / sH))
-            val w1 = alignDim(sW * scale1, wAlign, minCodecW, maxCodecW)
-            val h1 = alignDim(sH * scale1, hAlign, minCodecH, maxCodecH)
-            if (vc == null) return Pair(w1, h1)
-            if (w1 >= 64 && h1 >= 64 && vc.isSizeSupported(w1, h1)) return Pair(w1, h1)
-            try {
-                val hRangeForW = vc.getSupportedHeightsFor(w1)
-                val maxHForW = min(cap, hRangeForW.upper).toFloat()
-                val scale2 = min(scale1, maxHForW / sH)
-                val w2 = alignDim(sW * scale2, wAlign, minCodecW, maxCodecW)
-                val h2 = alignDim(sH * scale2, hAlign, max(minCodecH, hRangeForW.lower), hRangeForW.upper)
-                if (w2 >= 64 && h2 >= 64 && vc.isSizeSupported(w2, h2)) return Pair(w2, h2)
-            } catch (_: Exception) {}
-        }
-        val fallbackScale = min(1.0f, min(640f / sW, 640f / sH))
-        return Pair(alignDim(sW * fallbackScale, 16, 64, 640), alignDim(sH * fallbackScale, 16, 64, 640))
-    }
-
-    private fun encodeHighBitrateVideo(
+    internal fun encodeHighBitrateVideo(
         context: Context, baseName: String, srcW: Int, srcH: Int, layerBmp: Bitmap,
         temporalStrokes: List<TemporalAnimatedStroke>, paperColor: Int,
         startTimeSec: Float, durationSec: Float, isWebm: Boolean,
-        onProgress: (Float, String) -> Unit
+        onProgress: (Float, String) -> Unit, verifyOnly:Boolean=false
     ): Result<String> {
         val ext = if (isWebm) "webm" else "mp4"
         val outMime = if (isWebm) "video/webm" else "video/mp4"
         val tempFile = File(context.cacheDir, "anim_export_${System.currentTimeMillis()}.$ext")
 
-        var encoder: MediaCodec? = null
-        var codecMime = if (isWebm) MediaFormat.MIMETYPE_VIDEO_VP9 else MediaFormat.MIMETYPE_VIDEO_AVC
-        if (isWebm) {
-            try {
-                encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_VP9)
-            } catch (_: Exception) {
-                codecMime = MediaFormat.MIMETYPE_VIDEO_VP8
-                encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_VP8)
-            }
-        } else {
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        }
-
-        val enc = encoder ?: throw IllegalStateException("Video encoder unavailable")
-        var pendingSurface: Surface?=null
+        val vidW=srcW;val vidH=srcH
+        val (enc,inputSurface,fps,targetBitrate)=VideoTarget.start(isWebm,srcW,srcH)
         var pendingMuxer: MediaMuxer?=null
         var pendingEgl: EglBitmapSurfaceRenderer?=null
         var pendingBase: Bitmap?=null
         try {
-        val vc = try { enc.codecInfo.getCapabilitiesForType(codecMime).videoCapabilities } catch (_: Exception) { null }
-        val (vidW, vidH) = resolveSupportedVideoSize(vc, srcW, srcH)
-        val targetBitrate = vc?.bitrateRange?.clamp(28_000_000) ?: 24_000_000
-        var fps = 60
-        try {
-            val maxFps = vc?.getSupportedFrameRatesFor(vidW, vidH)?.upper?.toInt() ?: 60
-            if (maxFps < 60) fps = maxFps.coerceIn(24, 60)
-        } catch (_: Exception) {}
-
-        val format = MediaFormat.createVideoFormat(codecMime, vidW, vidH).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-
-        try {
-            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (_: Exception) {
-            enc.reset()
-            fps = 30
-            val fallbackBitrate = vc?.bitrateRange?.clamp(16_000_000) ?: 12_000_000
-            val fbFormat = MediaFormat.createVideoFormat(codecMime, vidW, vidH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, fallbackBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
-            enc.configure(fbFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
-
-        val inputSurface = enc.createInputSurface().also { pendingSurface=it }
-        enc.start()
-
         val muxerFormat = if (isWebm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
         val muxer = MediaMuxer(tempFile.absolutePath, muxerFormat).also { pendingMuxer=it }
         var trackIndex = -1
@@ -468,7 +383,7 @@ object ProjectStorageManager {
             onFlushCallback = { batch -> eglHelper.drawGpuShapeBatch(batch) }
         }
 
-        val totalFrames = (fps * durationSec).roundToInt().coerceAtLeast(15)
+        val totalFrames = (fps * durationSec).roundToInt().coerceAtLeast(1)
         val mbpsStr = String.format("%.0f Mbps", targetBitrate / 1_000_000f)
         val durLabel = if (durationSec % 1f == 0f) String.format("%.0fs", durationSec) else String.format("%.1fs", durationSec)
 
@@ -503,6 +418,8 @@ object ProjectStorageManager {
             muxer.stop()
             muxer.release()
             pendingMuxer=null
+            VideoTarget.verify(tempFile,srcW,srcH,totalFrames)
+            if(verifyOnly)return Result.success("verified")
             val savedPath = saveVideoToMediaStoreOrDisk(context, tempFile, "$baseName.$ext", outMime)
             return Result.success("$savedPath ($durLabel ${vidW}×${vidH} ${fps}fps $mbpsStr)")
         } finally {
@@ -510,7 +427,7 @@ object ProjectStorageManager {
             try { pendingEgl?.release() } catch (_:Exception) {}
             try { enc.stop() } catch (_:Exception) {}
             try { enc.release() } catch (_:Exception) {}
-            try { pendingSurface?.release() } catch (_:Exception) {}
+            try { inputSurface.release() } catch (_:Exception) {}
             try { pendingMuxer?.release() } catch (_:Exception) {}
             tempFile.delete()
         }
@@ -779,6 +696,9 @@ object ProjectStorageManager {
             eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
             check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext))
 
+            RunLog.event("GL ${GLES20.glGetString(GLES20.GL_RENDERER)} ${GLES20.glGetString(GLES20.GL_VERSION)}")
+            val maxSize=IntArray(1); GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE,maxSize,0)
+            check(max(width,height)<=maxSize[0]){"Canvas exceeds GPU texture limit"}
             val vTexShader = compileShader(
                 GLES20.GL_VERTEX_SHADER,
                 "attribute vec4 aPosition;\nattribute vec2 aTexCoord;\nvarying vec2 vTexCoord;\n" +
@@ -926,7 +846,8 @@ object ProjectStorageManager {
         }
 
         fun endGpuFrame(ptsNs: Long) {
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
+            check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"GPU frame failed"}
+            check(EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs))
             check(EGL14.eglSwapBuffers(eglDisplay, eglSurface))
         }
 
@@ -973,7 +894,7 @@ object ProjectStorageManager {
                     }
                     savedLoc = "Download/SketchBookOSS/$fileName"
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) { RunLog.error("storage",e) }
 
             try {
                 val resolver = context.contentResolver
@@ -990,7 +911,7 @@ object ProjectStorageManager {
                     }
                     if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) { RunLog.error("storage",e) }
             if (savedLoc.isNotEmpty()) return savedLoc
         }
 
@@ -1000,7 +921,7 @@ object ProjectStorageManager {
             val dlFile = File(pubDl, fileName)
             FileInputStream(srcFile).use { inp -> FileOutputStream(dlFile).use { out -> inp.copyTo(out,131072) } }
             savedLoc = "Download/SketchBookOSS/$fileName"
-        } catch (_: Exception) {}
+        } catch (e: Exception) { RunLog.error("storage",e) }
 
         try {
             val pubPic = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "SketchBookOSS")
@@ -1008,7 +929,7 @@ object ProjectStorageManager {
             val picFile = File(pubPic, fileName)
             FileInputStream(srcFile).use { inp -> FileOutputStream(picFile).use { out -> inp.copyTo(out,131072) } }
             if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
-        } catch (_: Exception) {}
+        } catch (e: Exception) { RunLog.error("storage",e) }
 
         if (savedLoc.isNotEmpty()) return savedLoc
         val fbDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, "SketchBookOSS")
@@ -1146,7 +1067,7 @@ object ProjectStorageManager {
         val softwareBytes = softwareStr.toByteArray(Charsets.US_ASCII)
 
         val ifdOffset = 8
-        val numEntries = 12
+        val numEntries = 13
         val afterIfdOffset = ifdOffset + 2 + (numEntries * 12) + 4
         val bpsOffset = afterIfdOffset
         val xResOffset = bpsOffset + 8
@@ -1183,6 +1104,7 @@ object ProjectStorageManager {
         putIfdEntry(283, 5, 1, yResOffset)
         putIfdEntry(305, 2, softwareBytes.size, softOffset)
 
+        putIfdEntry(338,3,1,2) // straight RGBA from Bitmap.getPixels
         headerBuf.putInt(0)
 
         headerBuf.position(bpsOffset)
@@ -1202,19 +1124,14 @@ object ProjectStorageManager {
         val chunkRows = min(64, h).coerceAtLeast(1)
         val chunkPixels = IntArray(w * chunkRows)
         val chunkBytes = ByteArray(w * chunkRows * 4)
+        val packed=ByteBuffer.wrap(chunkBytes).order(ByteOrder.BIG_ENDIAN).asIntBuffer()
         var y = 0
         while (y < h) {
             val rows = min(chunkRows, h - y)
             bmp.getPixels(chunkPixels, 0, w, 0, y, w, rows)
             val totalPx = w * rows
-            var bPos = 0
-            for (i in 0 until totalPx) {
-                val c = chunkPixels[i]
-                chunkBytes[bPos++] = ((c shr 16) and 0xFF).toByte()
-                chunkBytes[bPos++] = ((c shr 8) and 0xFF).toByte()
-                chunkBytes[bPos++] = (c and 0xFF).toByte()
-                chunkBytes[bPos++] = ((c shr 24) and 0xFF).toByte()
-            }
+            for (i in 0 until totalPx) chunkPixels[i]=Integer.rotateLeft(chunkPixels[i],8)
+            packed.rewind();packed.put(chunkPixels,0,totalPx)
             bos.write(chunkBytes, 0, totalPx * 4)
             y += rows
         }

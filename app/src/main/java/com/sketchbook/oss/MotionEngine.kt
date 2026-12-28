@@ -32,6 +32,7 @@ internal object MotionPrograms {
 class MotionNodes {
     class Block {
         val f = FloatArray(32 * 12)
+        var revision = 0
         var count = 0
         var left = Float.POSITIVE_INFINITY
         var top = Float.POSITIVE_INFINITY
@@ -90,6 +91,7 @@ class MotionNodes {
         f[j + 9] = n.tangentDeg
         f[j + 10] = n.pressure
         f[j + 11] = n.dabIndex.toFloat()
+        b.revision++
         b.include(n.x, n.y, n.radius)
     }
 
@@ -373,12 +375,13 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
         strokes: List<TemporalAnimatedStroke>,
         bitmap: Bitmap?,
         t: Float,
+        first:Int=0, end:Int=strokes.size,
     ) {
         out = canvas
         gpu = batch
         try {
             val clipped = canvas != null && canvas.getClipBounds(clip)
-            for (index in strokes.indices) {
+            for (index in first until end) {
                 val ts = strokes[index]
                 if (ts.nodes.size == 0) continue
                 erase = ts.isErase

@@ -19,6 +19,7 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 object UnifiedBrushRenderer {
+    internal val ink=InkQueue()
     val shaderVM = BrushShaderVM()
     private val previewVM = BrushShaderVM()
     private val drawingVM = BrushShaderVM()
@@ -296,6 +297,9 @@ object UnifiedBrushRenderer {
         }
 
         history?.disc(drawX,drawY,rad * if (brush.brushType==SketchBrushType.GLOW) 1.9f else 1.1f)
+        if(history!=null && smudgeBitmap!=null && brush.modMode.isEmpty() &&
+            brush.brushType!=SketchBrushType.GLOW && brush.id.startsWith("b") &&
+            ink.add(smudgeBitmap,brush,drawX,drawY,rad,dabAlpha,pClamped,baseColor,isEraseMode,smudgeCarryColorHolder)) return
         when (brush.brushType) {
             SketchBrushType.SMUDGE -> {
                 var sCol = baseColor

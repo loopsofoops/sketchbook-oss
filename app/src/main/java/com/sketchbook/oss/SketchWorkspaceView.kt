@@ -208,9 +208,27 @@ class SketchWorkspaceView(
         strokeJoin = Paint.Join.ROUND
     }
 
+    private var motionMesh:MotionMesh?=null
+    internal fun dropRenderCaches(){
+        if(android.os.Build.VERSION.SDK_INT>=34)motionMesh?.clear()
+        viewportRaster.reset()
+    }
+    internal fun diagnosticScene(){
+        val m=motionMesh
+        val path=if(android.os.Build.VERSION.SDK_INT>=34 && m!=null)
+            "meshNodes=${m.submitted} rebuilt=${m.rebuilt} batches=${m.batches} referenceNodes=${m.fallback}" else "Canvas"
+        val ink=UnifiedBrushRenderer.ink
+        val b=brushAndColorModal.selectedBrush()
+        RunLog.scene("${project.width}x${project.height} scale=${viewMatrix.mapRadius(1f)} tool=${b.iconStyle} size=${b.size} space=${b.spacing} tracks=${project.temporalStrokes.size} nodes=${project.temporalStrokes.sumOf{it.nodes.size}} agents=${liveAgents.size} historyKiB=${project.history.sizeBytes()/1024} $path inkDabs=${ink.dabs} calls=${ink.batches} inkUs=${ink.nanos/1000}")
+    }
     private fun renderTemporalAnimatedStrokes(canvas: Canvas, timeSec: Float) {
         if (project.temporalStrokes.isEmpty()) return
         val bmp = project.ensureCanvasBitmap()
+        if(android.os.Build.VERSION.SDK_INT>=34 && canvas.isHardwareAccelerated){
+            val renderer=motionMesh ?: MotionMesh().also{motionMesh=it}
+            renderer.render(canvas,project.temporalStrokes,bmp,timeSec,viewMatrix.mapRadius(1f))
+            return
+        }
         UnifiedBrushRenderer.renderTemporalStrokes(
             canvas = canvas,
             temporalStrokes = project.temporalStrokes,
@@ -233,7 +251,7 @@ class SketchWorkspaceView(
 
     private var statusBannerText: String? = null
     private var statusBannerExpiry: Long = 0L
-    private val animStartNano = System.nanoTime()
+    private var animStartNano = System.nanoTime()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -330,6 +348,8 @@ class SketchWorkspaceView(
     }
 
     override fun onDraw(canvas: Canvas) {
+        val drawStart=System.nanoTime()
+        var motionTime=0L
         super.onDraw(canvas)
         hitZones.clear()
 
@@ -381,11 +401,28 @@ class SketchWorkspaceView(
         stepAndPaintLivePhysicsAgents()
         viewportRaster.draw(canvas,bmp,bitmapPaint,viewMatrix,inverseViewMatrix,width,height)
         if(project.temporalStrokes.isNotEmpty()) {
+            val motionBegin=System.nanoTime()
             android.os.Trace.beginSection("SketchBook.motion")
             try { renderTemporalAnimatedStrokes(canvas,timeSec) }
-            finally { android.os.Trace.endSection() }
+            finally { android.os.Trace.endSection();motionTime=System.nanoTime()-motionBegin }
         }
 
+        // Provisional finger input remains separate from undo and is discarded on a pinch.
+        if(isDrawingStroke && !strokeCommittedToBitmap && pendingStrokeSamples.isNotEmpty() && maxPointersInGesture==1){
+            val brush=brushAndColorModal.selectedBrush()
+            val color=brushAndColorModal.colorState
+            val tmp=previewInk
+            tmp.color=if(color.isColorlessEraser || brush.brushType==SketchBrushType.ERASER) pal.paperTint else color.currentColor
+            tmp.alpha=(brush.opacity*1.6f).toInt().coerceIn(0,180)
+            tmp.strokeWidth=max(1f,brush.size*(brush.sizeLightPressure+(brush.sizeHeavyPressure-brush.sizeLightPressure)*lastPressure)/100f)
+            val first=pendingStrokeSamples.first().pt
+            if(pendingStrokeSamples.size==1)canvas.drawPoint(first.x,first.y,tmp)
+            else {
+                previewLine.rewind();previewLine.moveTo(first.x,first.y)
+                for(i in 1 until pendingStrokeSamples.size)previewLine.lineTo(pendingStrokeSamples[i].pt.x,pendingStrokeSamples[i].pt.y)
+                canvas.drawPath(previewLine,tmp)
+            }
+        }
         modEngine.renderCanvasOverlays(canvas, bmpRect, project)
         canvas.restore()
 
@@ -452,6 +489,7 @@ class SketchWorkspaceView(
             canvas.drawText(bannerMsg, w / 2f, by + bh * 0.64f, textPaint)
         }
 
+        if(RunLog.draw(drawStart,motionTime))diagnosticScene()
         if (modEngine.hasActiveAnimations() || project.temporalStrokes.isNotEmpty() || liveAgents.isNotEmpty()) {
             postInvalidateOnAnimation()
         }
@@ -613,7 +651,7 @@ class SketchWorkspaceView(
             MenuItem("MENU_NEW_SKETCH", "New Sketch", true),
             MenuItem("MENU_SAVE", "Save", true),
             MenuItem("MENU_IMPORT", "Import from Files", true),
-            MenuItem("MENU_PREFS", "Preferences", false),
+            MenuItem("MENU_PREFS", "Preferences", true),
             MenuItem("MENU_SHARE", "Share / Export", true),
             MenuItem("MENU_MODS", "Mods", true)
         )
@@ -1575,7 +1613,13 @@ class SketchWorkspaceView(
     // ==========================================================================
     // TOUCH ENGINE: NON-CLOSABLE SAVING LOCK + OUTSIDE-TAP AUTO-CLOSE & DRAW
     // ==========================================================================
+    private val previewLine=android.graphics.Path()
+    private val previewInk=Paint(1).apply{style=Paint.Style.STROKE;strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND}
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        RunLog.input(event)
+        return try{processTouch(event)}finally{UnifiedBrushRenderer.ink.flush()}
+    }
+    private fun processTouch(event: MotionEvent): Boolean {
         // Block all touch input while the non-closable "Saving sketch..." modal is running!
         if (isSavingInProgress) return true
 
@@ -1722,6 +1766,8 @@ class SketchWorkspaceView(
                         val under = bmp.getPixel(sxInt, syInt)
                         smudgeCarryColor = if (Color.alpha(under) < 15) modEngine.resolveUiPalette().paperTint else under
                         pendingStrokeSamples.add(QueuedStrokeSample(PointF(cPt.x, cPt.y), lastPressure))
+                        if(event.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS)commitPendingStrokeSamples()
+                        invalidate()
                     }
                     return true
                 }
@@ -1822,6 +1868,8 @@ class SketchWorkspaceView(
                         stampSelectedBrushSegment(prevCanvasPt,lastCanvasPt,lastCanvasPt,lastPressure)
                         if(project.history.lost) showBanner("Insufficient memory for undo")
                     }
+                    val strokeBrush=brushAndColorModal.selectedBrush()
+                    RunLog.event("stroke style=${strokeBrush.iconStyle} type=${strokeBrush.brushType} scale=${viewMatrix.mapRadius(1f)} size=${strokeBrush.size} mode=${activeTemporalStroke?.kernel?:"raster"} dabs=${activeTemporalStroke?.nodes?.size?:dabCounter} durationMs=${event.eventTime-gestureDownTimeMs} undoLost=${project.history.lost}")
                     val ts = activeTemporalStroke
                     if (ts != null && ts.nodes.size == 1) {
                         val n0 = ts.nodes[0]
@@ -1989,8 +2037,9 @@ class SketchWorkspaceView(
 
     private fun stampDab(x:Float,y:Float,tx:Float,ty:Float,p:Float) {
         val brush=brushAndColorModal.selectedBrush()
-        val angle=Math.toDegrees(atan2(ty.toDouble(),tx.toDouble())).toFloat()
         val ts=activeTemporalStroke
+        val angle=if(ts!=null || brush.modMode.isNotEmpty() || !brush.id.startsWith("b"))
+            Math.toDegrees(atan2(ty.toDouble(),tx.toDouble())).toFloat() else 0f
         if(ts!=null) {
             val factor=(brush.sizeLightPressure+(brush.sizeHeavyPressure-brush.sizeLightPressure)*p)*.01f
             val r=max(1f,brush.size*.5f*factor.coerceIn(.1f,1.5f))
@@ -2039,7 +2088,15 @@ class SketchWorkspaceView(
             closeInlineEditor()
         }
 
+        RunLog.event("tap ${zone.id.take(48)}")
         when (zone.id) {
+            "MENU_PREFS" -> {
+                popupState=TopPopupState.NONE
+                diagnosticScene()
+                (context as? MainActivity)?.snapshotFrames()
+                (context as? android.app.Activity)?.let{RunLog.menu(it,this)}
+                invalidate()
+            }
             "TOP_BTN_1" -> {
                 popupState = if (popupState == TopPopupState.BUTTON1_MAIN) TopPopupState.NONE else TopPopupState.BUTTON1_MAIN
                 invalidate()
@@ -2406,7 +2463,7 @@ class SketchWorkspaceView(
         }
         liveAgents.clear()
         activeTemporalStroke=null
-        viewportRaster.reset()
+        dropRenderCaches()
         project.releaseAll()
         project=candidate
         return true
@@ -2430,23 +2487,17 @@ class SketchWorkspaceView(
         }
     }
 
-    fun applyImportedBitmapAsNewProject(bmp: android.graphics.Bitmap, suggestedName: String) {
-        val candidate = SketchProjectState(
-            name = suggestedName.ifBlank { SketchProjectState.nextDefaultName() },
-            width = bmp.width.coerceAtMost(8192),
-            height = bmp.height.coerceAtMost(8192),
-            isDirty = true,
-            isSavedOnce = false
-        )
-        if (!installProject(candidate)) { bmp.recycle(); return }
-        val layerBmp = project.ensureCanvasBitmap()
-        val c = Canvas(layerBmp)
-        c.drawBitmap(bmp, null, RectF(0f, 0f, layerBmp.width.toFloat(), layerBmp.height.toFloat()), null)
-        bmp.recycle()
+    internal fun installImported(data:ImportResult,name:String) {
+        val b=data.bitmap
+        val p=SketchProjectState(name.ifBlank { SketchProjectState.nextDefaultName() },b.width,b.height,true)
+        p.canvasBitmap=b
+        p.temporalStrokes.addAll(data.strokes)
+        if(!installProject(p)){b.recycle();return}
+        animStartNano=System.nanoTime()-(data.clock*1e9).toLong()
         resetCanvasTransform()
-        ProjectStorageManager.saveLastDimensions(context, project.width, project.height)
-        showBanner("Imported Project: ${project.width} × ${project.height}")
-        invalidate()
+        ProjectStorageManager.saveLastDimensions(context,b.width,b.height)
+        showBanner("${data.status} • ${b.width} × ${b.height}")
+        diagnosticScene();invalidate()
     }
 
     private fun checkSaveOrDiscardIfDirty(onProceed: () -> Unit) {
@@ -2529,7 +2580,9 @@ class SketchWorkspaceView(
         val temporalSnapshot = project.temporalStrokes.toList()
 
         Thread {
-            val res = ProjectStorageManager.saveProjectToDevice(
+            val op="project ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
+            val begun=RunLog.begin(op)
+            val res = try { ProjectStorageManager.saveProjectToDevice(
                 context = appCtx,
                 project = project,
                 asCopy = asCopy,
@@ -2537,6 +2590,8 @@ class SketchWorkspaceView(
                 snapshotTimeSec = snapTimeSec,
                 temporalStrokesSnapshot = temporalSnapshot
             )
+            }catch(e:Throwable){Result.failure<String>(e)}
+            RunLog.end(op,begun,res.exceptionOrNull())
             post {
                 isSavingInProgress = false
                 savingProgressFraction = -1f
@@ -2570,7 +2625,9 @@ class SketchWorkspaceView(
         val temporalSnapshot = project.temporalStrokes.toList()
 
         Thread {
-            val res = ProjectStorageManager.exportStaticFormatToDevice(
+            val op="static $formatCode ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
+            val begun=RunLog.begin(op)
+            val res = try { ProjectStorageManager.exportStaticFormatToDevice(
                 context = appCtx,
                 project = project,
                 formatCode = formatCode,
@@ -2578,6 +2635,8 @@ class SketchWorkspaceView(
                 snapshotTimeSec = snapTimeSec,
                 temporalStrokesSnapshot = temporalSnapshot
             )
+            }catch(e:Throwable){Result.failure<String>(e)}
+            RunLog.end(op,begun,res.exceptionOrNull())
             post {
                 isSavingInProgress = false
                 savingProgressFraction = -1f
@@ -2611,7 +2670,9 @@ class SketchWorkspaceView(
 
         val chosenDur = animExportDurationSec.coerceIn(0.5f, 60f)
         Thread {
-            val res = ProjectStorageManager.saveAnimatedProjectToDevice(
+            val op="animated ${format.ext} ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
+            val begun=RunLog.begin(op)
+            val res = try { ProjectStorageManager.saveAnimatedProjectToDevice(
                 context = appCtx,
                 project = project,
                 format = format,
@@ -2620,11 +2681,14 @@ class SketchWorkspaceView(
                 durationSec = chosenDur,
                 temporalStrokesSnapshot = temporalSnapshot,
                 onProgress = { frac, statusText ->
+                    if((frac*100).toInt()/10!=(savingProgressFraction*100).toInt()/10)RunLog.event("progress ${statusText.take(120)}")
                     savingProgressFraction = frac
                     savingModalSubtitle = statusText
                     postInvalidateOnAnimation()
                 }
             )
+            }catch(e:Throwable){Result.failure<String>(e)}
+            RunLog.end(op,begun,res.exceptionOrNull())
             post {
                 isSavingInProgress = false
                 savingProgressFraction = -1f

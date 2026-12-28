@@ -4,6 +4,17 @@ plugins {
 }
 val runNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 android {
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    defaultConfig {
+        ndk { abiFilters.add("arm64-v8a") }
+    }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     namespace = "com.sketchbook.oss"
     compileSdk = 34
     defaultConfig {
@@ -43,4 +54,31 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}
+
+// The existing workflow invokes assembleRelease directly.
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    maxHeapSize = "1g"
+    testLogging { events("passed", "skipped", "failed") }
+}
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    dependsOn("testDebugUnitTest")
+}
+
+// Exercise the same source used by JNI on the Linux build host.
+if (System.getProperty("os.name").startsWith("Linux")) {
+    val nativeTest = layout.buildDirectory.file("checks/ink_test")
+    val compileInkTest = tasks.register<Exec>("compileInkTest") {
+        inputs.files("src/main/cpp/ink.h","src/test/cpp/ink_test.cpp")
+        outputs.file(nativeTest)
+        doFirst { nativeTest.get().asFile.parentFile.mkdirs() }
+        commandLine("g++","-std=c++20","-O2","-Isrc/main/cpp","src/test/cpp/ink_test.cpp",
+            "-o", nativeTest.get().asFile.absolutePath)
+    }
+    val testInk = tasks.register<Exec>("testInk") {
+        dependsOn(compileInkTest)
+        commandLine(nativeTest.get().asFile.absolutePath)
+    }
+    tasks.matching { it.name == "assembleRelease" }.configureEach { dependsOn(testInk) }
 }

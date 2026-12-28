@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { RunLog.init(this) }
         supportRequestWindowFeature(Window.FEATURE_NO_TITLE)
         window.statusBarColor = Color.rgb(117, 117, 117)
         window.navigationBarColor = Color.rgb(127, 127, 127)
@@ -90,10 +91,15 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
         rootLayout.addView(inlineEditText, FrameLayout.LayoutParams(0, 0))
 
         setContentView(rootLayout)
+        runCatching {
+            recorder=FrameRecorder(window).also { it.start() }
+
+        }.onFailure { RunLog.error("metrics",it) }
+        runCatching { RunLog.launchChecks(this) }.onFailure { RunLog.error("selftest_setup",it) }
         // Ask for the fastest refresh mode at the current resolution, up to the T4x panel rate.
         // Android still controls power, thermal limits and the actual refresh rate.
-        if (Build.VERSION.SDK_INT >= 30) {
-            val panel = display
+        if (Build.VERSION.SDK_INT >= 30) runCatching {
+            val panel = windowManager.defaultDisplay
             if (panel != null) {
                 val active = panel.mode
                 val hz = panel.supportedModes.filter {
@@ -102,10 +108,20 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
                 }.maxOfOrNull { it.refreshRate } ?: 0f
                 if(hz > 60.5f) window.attributes = window.attributes.apply { preferredRefreshRate=hz }
             }
-        }
+        }.onFailure { RunLog.error("display_mode",it) }
         requestLegacyStoragePermissionsIfNeeded()
     }
 
+    private var recorder:FrameRecorder?=null
+    override fun onResume(){super.onResume();RunLog.visibility(true)}
+    override fun onPause(){recorder?.snapshot();RunLog.visibility(false);super.onPause()}
+    override fun onDestroy(){recorder?.stop();super.onDestroy()}
+    override fun onTrimMemory(level:Int) {
+        super.onTrimMemory(level)
+        RunLog.event("trimMemory level=$level")
+        if(::workspaceView.isInitialized)workspaceView.dropRenderCaches()
+    }
+    internal fun snapshotFrames()=recorder?.snapshot()
     override fun onBeginInlineEdit(
         field: InlineEditField,
         bounds: RectF,
@@ -172,17 +188,19 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
     override fun onRequestImportImage() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "image/*"
+            type = "*/*"
         }
         try {
             @Suppress("DEPRECATION")
             startActivityForResult(intent, REQ_IMPORT_IMAGE)
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            RunLog.error("picker",err)
             val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
-                type = "image/*"
+                type = "*/*"
             }
             @Suppress("DEPRECATION")
-            startActivityForResult(Intent.createChooser(fallback, "Import Image as Project"), REQ_IMPORT_IMAGE)
+            runCatching { startActivityForResult(Intent.createChooser(fallback, "Import Image as Project"), REQ_IMPORT_IMAGE) }
+                .onFailure { RunLog.error("picker_fallback",it);workspaceView.showBanner("File picker unavailable") }
         }
     }
 
@@ -191,26 +209,27 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_IMPORT_IMAGE && resultCode == Activity.RESULT_OK) {
             val uri: Uri = data?.data ?: return
-            try {
-                contentResolver.openInputStream(uri)?.use { inputStream ->
-                    val info=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-                    BitmapFactory.decodeStream(inputStream,null,info)
-                    val opts=BitmapFactory.Options()
-                    while(maxOf(info.outWidth,info.outHeight)/opts.inSampleSize.coerceAtLeast(1)>16384)
-                        opts.inSampleSize=opts.inSampleSize.coerceAtLeast(1)*2
-                    val decoded=contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it,null,opts) }
-                    if (decoded != null) {
-                        val fileName = queryFileName(uri).substringBeforeLast(".")
-                        workspaceView.applyImportedBitmapAsNewProject(decoded, fileName)
-                    } else {
-                        workspaceView.showBanner("Could not decode selected image")
-                    }
+            val view=workspaceView
+            if(view.isSavingInProgress)return
+            view.savingModalTitle="Importing…";view.savingModalSubtitle="Checking image"
+            view.savingProgressFraction=-1f;view.isSavingInProgress=true;view.invalidate()
+            val known=view.modEngine.getInjectedModBrushes().mapNotNull{it.modParams["code"]}.toSet()
+            val at=RunLog.begin("import")
+            Thread({
+                val result=runCatching{
+                    val name=queryFileName(uri).substringBeforeLast(".")
+                    val loaded=ProjectReader.open(applicationContext,uri,known)
+                    RunLog.event("import type=${loaded.status} ${loaded.bitmap.width}x${loaded.bitmap.height} tracks=${loaded.strokes.size}")
+                    name to loaded
                 }
-            } catch (e: Exception) {
-                workspaceView.showBanner("Import error: ${e.message}")
-            } catch (_:OutOfMemoryError) {
-                workspaceView.showBanner("Not enough memory to import this image")
-            }
+                RunLog.end("import",at,result.exceptionOrNull())
+                runOnUiThread {
+                    view.isSavingInProgress=false;view.invalidate()
+                    if(isFinishing || isDestroyed)result.getOrNull()?.second?.bitmap?.recycle()
+                    else result.onSuccess{(name,data)->view.installImported(data,name)}
+                        .onFailure{view.showBanner(if(it is OutOfMemoryError)"Insufficient memory to import" else "Invalid or unsupported image • see Preferences")}
+                }
+            },"ImageImport").start()
         }
     }
 
