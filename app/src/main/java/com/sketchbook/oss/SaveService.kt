@@ -3,6 +3,7 @@ package com.sketchbook.oss
 import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.*
 import androidx.core.app.NotificationCompat
 import kotlin.math.roundToInt
