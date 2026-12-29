@@ -48,12 +48,11 @@ internal object RunLog {
     }.take(6000)
     fun error(area:String,t:Throwable)=event("ERROR $area "+trace(t))
     fun event(s:String) {
-        if(dir==null)return
+        val root=dir?:return
         if(pending.incrementAndGet()>256){pending.decrementAndGet();dropped.incrementAndGet();return}
         val ms=SystemClock.elapsedRealtime()-start
         io.execute{
             try{
-                val root=dir?:return@execute
                 val file=File(root,"$id.log")
                 val text="+${ms}ms "+s.take(6400)+"\n"
                 if(bytes+text.length*2>LIMIT) {
@@ -74,7 +73,29 @@ internal object RunLog {
         event("END $op ok=${err==null} ms=${SystemClock.elapsedRealtime()-at}")
         active="workspace"
     }
-    private fun sessions()=dir?.listFiles()?.map{it.name.substringBefore('.') }?.distinct()?.sortedDescending().orEmpty()
+    private val reportName=Regex("[0-9]+[.](log|old|crash)")
+    private fun reports(root:File)=root.listFiles().orEmpty().filter{
+        it.isFile && reportName.matches(it.name) && it.nameWithoutExtension.toLongOrNull()!=null
+    }
+    private fun sessionIds(files:List<File>)=files.map{it.nameWithoutExtension}
+        .distinct().sortedByDescending{it.toLong()}
+    private fun sessions():List<String> {
+        val root=dir?:return emptyList()
+        return sessionIds(reports(root))
+    }
+    // Runs on the same serial queue as event writes and clipboard reads.
+    private fun prepareReports(root:File){
+        check(root.isDirectory || root.mkdirs())
+        val current=File(root,"$id.log")
+        if(current.length()==0L)current.writeText(header)
+        bytes=current.length().coerceAtMost(LIMIT.toLong()).toInt()
+        val files=reports(root)
+        val keep=sessionIds(files).filter{it!=id}.take(KEEP-1).toHashSet()
+        keep.add(id)
+        for(file in files){
+            if(file.nameWithoutExtension !in keep && !file.delete())dropped.incrementAndGet()
+        }
+    }
     private fun title(stamp:String)=SimpleDateFormat("dd MMM HH:mm:ss",Locale.US).format(Date(stamp.toLongOrNull()?:0))
     private fun readSession(stamp:String)=buildString {
         for(ext in listOf("old","log","crash")){
@@ -92,24 +113,28 @@ internal object RunLog {
         event("memory javaKiB=${(rt.totalMemory()-rt.freeMemory())/1024} nativeKiB=${Debug.getNativeHeapAllocatedSize()/1024} pssKiB=${Debug.getPss()} availMiB=${info.availMem shr 20} low=${info.lowMemory} thermal=$thermal powerSave=${pm?.isPowerSaveMode} batteryDeciC=$temp diskMiB=${context.filesDir.usableSpace shr 20} gc=${Debug.getRuntimeStat("art.gc.gc-count")} droppedLogs=${dropped.get()}")
     }
     @Synchronized fun init(ctx:Context){
-        if(dir!=null)return
         val app=ctx.applicationContext
-        val version=runCatching { app.packageManager.getPackageInfo(app.packageName,0).versionName }.getOrNull()
-        header="SketchBook OSS diagnostics $version • run=$id (${title(id)})\n${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.firstOrNull()} cpu=${Runtime.getRuntime().availableProcessors()} maxHeapMiB=${Runtime.getRuntime().maxMemory() shr 20}\n"
         val root=File(app.noBackupFilesDir,"run-reports")
+        // Activities can be recreated while the process recorder is still alive.
+        // Recheck storage every time, but install process hooks only once.
+        val firstLaunch=dir==null
+        if(firstLaunch){
+            val version=runCatching { app.packageManager.getPackageInfo(app.packageName,0).versionName }.getOrNull()
+            header="SketchBook OSS diagnostics $version • run=$id (${title(id)})\n${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.firstOrNull()} cpu=${Runtime.getRuntime().availableProcessors()} maxHeapMiB=${Runtime.getRuntime().maxMemory() shr 20}\n"
+        }
         dir=root
+        io.execute{runCatching{prepareReports(root)}.onFailure{error("retention",it)}}
+        if(!firstLaunch)return
         val old=Thread.getDefaultUncaughtExceptionHandler()
         if(old!=null)Thread.setDefaultUncaughtExceptionHandler { thread,t ->
             try{
-                root.mkdirs()
-                File(root,"$id.crash").writeText("CRASH +${SystemClock.elapsedRealtime()-start}ms main=${thread===Looper.getMainLooper().thread} task=$active $lastScene\n"+trace(t))
+                val crashRoot=dir?:root
+                crashRoot.mkdirs()
+                File(crashRoot,"$id.crash").writeText("CRASH +${SystemClock.elapsedRealtime()-start}ms main=${thread===Looper.getMainLooper().thread} task=$active $lastScene\n"+trace(t))
             }catch(_:Throwable){}finally{old.uncaughtException(thread,t)}
         }
         io.execute{
             runCatching {
-                root.mkdirs()
-                val keep=(listOf(id)+sessions().filter{it!=id}).take(KEEP)
-                root.listFiles()?.filter{it.name.substringBefore('.') !in keep}?.forEach{it.delete()}
                 if(Build.VERSION.SDK_INT>=30){
                     val am=app.getSystemService(ActivityManager::class.java)
                     am?.getHistoricalProcessExitReasons(null,0,4)?.forEach{
