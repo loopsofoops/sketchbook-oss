@@ -21,8 +21,8 @@ android {
         applicationId = "com.sketchbook.oss"
         minSdk = 24
         targetSdk = 34
-        versionCode = 10 + runNum
-        versionName = "1.1.$runNum"
+        versionCode = 300000000 + runNum
+        versionName = "1.2.$runNum"
     }
     signingConfigs {
         create("release") {

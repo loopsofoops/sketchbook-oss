@@ -188,13 +188,30 @@ class StudioTest {
                 view.draw(c);t+=80L
             }
             tap(875,60);check(view.studio.open)
-            tap(1017,198);check(view.project.book.index==1)
+            tap(937,198)
+            val dialog=checkNotNull(org.robolectric.shadows.ShadowDialog.getLatestDialog())
+            val tiles=ArrayList<View>()
+            checkNotNull(dialog.window).decorView.findViewsWithText(tiles,"Paint",View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+            check(tiles.first{it.contentDescription=="Paint"}.performClick())
+            check(view.project.book.index==1)
             val l=view.project.active
             check(l.passes.first().pixels!!.getPixel(10,10)==0)
-            tap(870,300);check(!l.shown)
-            tap(870,300);check(l.shown)
-            tap(1007,437);check(l.preserve)
-            tap(1007,437);check(!l.preserve)
+            tap(870,1510);check(!l.shown)
+            tap(870,1510);check(l.shown)
+            tap(1007,1640);check(l.preserve)
+            tap(1007,1640);check(!l.preserve)
+            // The upper grip moves the selected layer down. Dragging left swaps it back.
+            fun dragLayer(start:Int,end:Int,x:Int){
+                for((action,y) in listOf(0 to start,2 to end,1 to end)){
+                    val e=MotionEvent.obtain(t,t+action*30L,action,if(action==0)940f else x.toFloat(),y.toFloat(),0)
+                    view.onTouchEvent(e);e.recycle()
+                }
+                t+=120L;view.draw(c)
+            }
+            dragLayer(1650,1850,940)
+            check(view.project.book.index==0 && view.project.active===l)
+            dragLayer(1874,1540,720)
+            check(view.project.book.index==1 && view.project.active===l)
             tap(858,198);tap(543,1200);check(view.studio.open)
             tap(858,198);tap(543,1200);check(!view.studio.open)
             val modal=view.brushAndColorModal

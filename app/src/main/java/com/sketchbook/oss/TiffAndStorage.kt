@@ -226,15 +226,11 @@ object ProjectStorageManager {
             try {
             val vm = BrushShaderVM()
             project.frame(outBmp,snapshotTimeSec,vm,tint=paperColor)
-            val savedPngLocation = saveImageToMediaStoreOrDisk(
-                context, outBmp, finalName, "png", "image/png", Bitmap.CompressFormat.PNG, 100
-            )
-            val tiffDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "Projects")
-            if (!tiffDir.exists()) tiffDir.mkdirs()
-            val tiffFile = File(tiffDir, "$finalName.tif")
-            ProjectReader.saveBook(tiffFile,outBmp,project,snapshotTimeSec,paperColor)
-            val savedTiffLocation = saveTiffToPublicStorage(context, tiffFile, "$finalName.tif")
-            Result.success("$savedPngLocation + $savedTiffLocation")
+            val f=File.createTempFile("save-", ".tif",context.cacheDir)
+            try {
+                ProjectReader.saveBook(f,outBmp,project,snapshotTimeSec,paperColor)
+                Result.success(Documents.save(context,if(asCopy)null else project,f,"$finalName.tif"))
+            }finally{f.delete()}
             } finally { outBmp.recycle() }
         } catch (_: OutOfMemoryError) {
             Result.failure(IllegalStateException("Insufficient memory to export this canvas"))
@@ -313,12 +309,126 @@ object ProjectStorageManager {
         }
     }
 
+    /** Baseline AVC, no B frames, monotone timestamps from EGL and a complete EOS drain.
+     * If the first codec fails the decode check, use another encoder before publishing. */
+    internal fun movie(ctx:Context,name:String,sourceW:Int,sourceH:Int,seconds:Float,verifyOnly:Boolean,
+                       progress:(Float,String)->Unit,render:(Bitmap,Float)->Unit):String{
+        val tmp=File.createTempFile("checked-", ".mp4",ctx.cacheDir)
+        var err:Throwable?=null
+        try{
+            for(attempt in 0..3){
+                val scale=if(attempt==3)min(1f,1280f/max(sourceW,sourceH)) else 1f
+                val w=max(16,((sourceW*scale).roundToInt()+1) and -2)
+                val h=max(16,((sourceH*scale).roundToInt()+1) and -2)
+                val samples=linkedMapOf<Long,IntArray>()
+                val rate=try{
+                    tmp.delete()
+                    fun frame(b:Bitmap,i:Int,fps:Int,count:Int){
+                        b.eraseColor(Color.WHITE)
+                        render(b,i.toFloat()/fps)
+                        if(i==0 || i==count-1 || i==fps+1 || i%max(fps/2,count/20)==0){
+                            samples[i*1000000L/fps]=VideoTarget.signature(b)
+                        }
+                    }
+                    val rateUsed=if(attempt==1){
+                        val n=max(1,(seconds*60).roundToInt())
+                        SoftMovie.encode(tmp,false,w,h,n,progress){b,i->frame(b,i,60,n)}
+                        60
+                    }else{
+                        val started=VideoTarget.start(false,w,h,attempt)
+                        val enc=started.codec;val surface=started.surface;val fps=started.fps
+                        val count=max(1,(seconds*fps).roundToInt())
+                        var muxer:MediaMuxer?=null
+                        var egl:EglBitmapSurfaceRenderer?=null
+                        var buffer:Bitmap?=null
+                        try{
+                            val mux=MediaMuxer(tmp.path,MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also{muxer=it}
+                            val renderer=EglBitmapSurfaceRenderer(surface,w,h,w,h).also{egl=it}
+                            val b=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888).also{buffer=it}
+                            val info=MediaCodec.BufferInfo()
+                            var track=-1;var written=0;var last=-1L
+                            fun drain(end:Boolean){
+                                if(end)enc.signalEndOfInputStream()
+                                var retries=0
+                                while(true){
+                                    val idx=enc.dequeueOutputBuffer(info,if(end)10000L else 0L)
+                                    when{
+                                        idx==MediaCodec.INFO_TRY_AGAIN_LATER->{
+                                            if(!end)return
+                                            check(++retries<600){"AVC end of stream timeout"}
+                                        }
+                                        idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED->{
+                                            check(track<0)
+                                            track=mux.addTrack(enc.outputFormat);mux.start()
+                                        }
+                                        idx>=0->{
+                                            retries=0
+                                            val flags=info.flags
+                                            try{
+                                                if(info.size>0 && flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0){
+                                                    check(track>=0 && info.presentationTimeUs>last){"Invalid AVC timestamps"}
+                                                    if(written==0)check(flags and MediaCodec.BUFFER_FLAG_KEY_FRAME!=0)
+                                                    if(Build.VERSION.SDK_INT>=26)check(flags and MediaCodec.BUFFER_FLAG_PARTIAL_FRAME==0)
+                                                    val buf=checkNotNull(enc.getOutputBuffer(idx))
+                                                    buf.position(info.offset);buf.limit(info.offset+info.size)
+                                                    mux.writeSampleData(track,buf,info)
+                                                    last=info.presentationTimeUs;written++
+                                                }
+                                            }finally{enc.releaseOutputBuffer(idx,false)}
+                                            if(flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM!=0)return
+                                        }
+                                    }
+                                }
+                            }
+                            repeat(count){i->
+                                drain(false)
+                                frame(b,i,fps,count)
+                                renderer.uploadTexture(b);renderer.beginGpuFrame()
+                                check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Video texture failed"}
+                                renderer.endGpuFrame(i*1000000000L/fps)
+                                drain(false)
+                                if(i%5==0)progress((i+1f)/count,"H.264 • $w × $h • ${i+1}/$count")
+                            }
+                            drain(true)
+                            check(written==count){"AVC returned $written/$count frames"}
+                            mux.stop()
+                        }finally{
+                            runCatching{egl?.release()};runCatching{enc.stop()};runCatching{enc.release()}
+                            runCatching{surface.release()};runCatching{muxer?.release()};buffer?.recycle()
+                        }
+                        VideoTarget.verify(tmp,w,h,count)
+                        fps
+                    }
+                    progress(1f,"Checking playback • $w × $h")
+                    VideoTarget.decodeCheck(tmp,samples)
+                    rateUsed
+                }catch(e:Exception){
+                    err=e;RunLog.error("avc attempt $attempt",e);continue
+                }catch(e:LinkageError){
+                    err=e;RunLog.error("avc optional",e);continue
+                }
+                if(verifyOnly)return "verified"
+                val path=saveVideoToMediaStoreOrDisk(ctx,tmp,"$name.mp4","video/mp4")
+                return "$path ($w × $h • $rate fps)"
+            }
+            throw IllegalStateException("MP4 playback check failed. Try WebM.",err)
+        }finally{tmp.delete()}
+    }
+
+
     internal fun encodeHighBitrateVideo(
         context: Context, baseName: String, srcW: Int, srcH: Int, layerBmp: Bitmap,
         temporalStrokes: List<TemporalAnimatedStroke>, paperColor: Int,
         startTimeSec: Float, durationSec: Float, isWebm: Boolean,
         onProgress: (Float, String) -> Unit, verifyOnly:Boolean=false,project:SketchProjectState?=null
     ): Result<String> {
+        if(!isWebm)return runCatching{
+            val renderer=BrushShaderVM()
+            movie(context,baseName,srcW,srcH,durationSec,verifyOnly,onProgress){b,dt->
+                if(project!=null)project.frame(b,startTimeSec+dt,renderer,true,paperColor)
+                else renderCompositeFrame(b,layerBmp,temporalStrokes,paperColor,startTimeSec+dt,renderer)
+            }
+        }
         val ext = if (isWebm) "webm" else "mp4"
         val outMime = if (isWebm) "video/webm" else "video/mp4"
         val tempFile = File(context.cacheDir, "anim_export_${System.currentTimeMillis()}.$ext")
@@ -901,66 +1011,7 @@ object ProjectStorageManager {
 
     private fun saveTiffToPublicStorage(context: Context, srcFile: File, fileName: String): String {
         StudioShare.write(context,fileName,"image/tiff"){out->srcFile.inputStream().use{it.copyTo(out)}}?.let{return it}
-        var savedLoc = ""
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val resolver = context.contentResolver
-                val dlValues = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "image/tiff")
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/SketchBookOSS")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val dlUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, dlValues)
-                if (dlUri != null) {
-                    publish(resolver,dlUri) { out ->
-                        FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
-                    }
-                    savedLoc = "Download/SketchBookOSS/$fileName"
-                }
-            } catch (e: Exception) { RunLog.error("storage",e) }
-
-            try {
-                val resolver = context.contentResolver
-                val picValues = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/tiff")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/SketchBookOSS")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val picUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, picValues)
-                if (picUri != null) {
-                    publish(resolver,picUri) { out ->
-                        FileInputStream(srcFile).use { inp -> inp.copyTo(out,131072) }
-                    }
-                    if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
-                }
-            } catch (e: Exception) { RunLog.error("storage",e) }
-            if (savedLoc.isNotEmpty()) return savedLoc
-        }
-
-        try {
-            val pubDl = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "SketchBookOSS")
-            if (!pubDl.exists()) pubDl.mkdirs()
-            val dlFile = File(pubDl, fileName)
-            FileInputStream(srcFile).use { inp -> FileOutputStream(dlFile).use { out -> inp.copyTo(out,131072) } }
-            savedLoc = "Download/SketchBookOSS/$fileName"
-        } catch (e: Exception) { RunLog.error("storage",e) }
-
-        try {
-            val pubPic = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "SketchBookOSS")
-            if (!pubPic.exists()) pubPic.mkdirs()
-            val picFile = File(pubPic, fileName)
-            FileInputStream(srcFile).use { inp -> FileOutputStream(picFile).use { out -> inp.copyTo(out,131072) } }
-            if (savedLoc.isEmpty()) savedLoc = "Pictures/SketchBookOSS/$fileName"
-        } catch (e: Exception) { RunLog.error("storage",e) }
-
-        if (savedLoc.isNotEmpty()) return savedLoc
-        val fbDir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: context.filesDir, "SketchBookOSS")
-        if (!fbDir.exists()) fbDir.mkdirs()
-        val fbFile = File(fbDir, fileName)
-        FileInputStream(srcFile).use { inp -> FileOutputStream(fbFile).use { out -> inp.copyTo(out,131072) } }
-        return fbFile.absolutePath
+        return Documents.save(context,null,srcFile,fileName)
     }
 
     private fun saveImageToMediaStoreOrDisk(

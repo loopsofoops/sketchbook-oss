@@ -18,11 +18,24 @@ internal data class ImportResult(val bitmap:Bitmap,val strokes:List<TemporalAnim
 internal object ProjectReader {
     private const val SIGNATURE=0x53424f5353303031L // SBOSS001
     private const val LAYERS=0x53424f5353303032L // SBOSS002
+    private const val MOTION=0x53424f5353303034L
+    private const val STUDIO=0x53424f5353303033L
     private const val NODES=1_000_000
     private const val MAX=8192
     private fun allowed(w:Int,h:Int)=w in 1..MAX && h in 1..MAX
     private fun rowBuffer(w:Int)=ByteBuffer.allocate(w*4).order(ByteOrder.BIG_ENDIAN)
-    fun saveBook(file:File,flat:Bitmap,doc:SketchProjectState,time:Float,tint:Int=Color.WHITE) {
+    private const val JOURNAL=0x53424f53534a3031L
+    fun recover(file:File,known:Set<String>):Pair<ImportResult,org.json.JSONObject>{
+        val meta=DataInputStream(file.inputStream().buffered()).use{input->
+            require(input.readLong()==JOURNAL)
+            val text=input.readUTF()
+            val crc=CRC32().apply{update(text.toByteArray())}
+            check(crc.value==input.readLong())
+            org.json.JSONObject(text)
+        }
+        return checkNotNull(layered(file,known)) to meta
+    }
+    fun saveBook(file:File,flat:Bitmap,doc:SketchProjectState,time:Float,tint:Int=Color.WHITE,journal:String?=null) {
         val book=doc.book
         val tracks=book.tracks()
         val layer=doc.ensureCanvasBitmap()
@@ -33,7 +46,13 @@ internal object ProjectReader {
         try {
             val w=layer.width;val h=layer.height
             FileOutputStream(temp).use { stream ->
-                ProjectStorageManager.writeSketchbookTiff(flat,stream,w,h)
+                if(journal==null)ProjectStorageManager.writeSketchbookTiff(flat,stream,w,h)
+                else {
+                    val data=DataOutputStream(stream)
+                    data.writeLong(JOURNAL);data.writeUTF(journal)
+                    data.writeLong(CRC32().apply{update(journal.toByteArray())}.value)
+                    data.flush()
+                }
                 val offset=stream.channel.position()
                 val zip=Deflater(Deflater.BEST_SPEED)
                 val crc=CRC32()
@@ -45,18 +64,35 @@ internal object ProjectReader {
                         out.writeBoolean(visible);out.writeInt(color);out.writeInt(pattern)
                         out.writeInt(pitch);out.writeInt(strength);out.writeBoolean(custom)
                     }
+                    with(book.paper){out.writeInt(gradient);out.writeInt(second);out.writeInt(angle);out.writeInt(rule)}
+                    val folders=book.groups.filter{entry->book.layers.any{it.folder==entry.key}}
+                    out.writeInt(folders.size)
+                    for((id,g)in folders){
+                        out.writeInt(id);out.writeUTF(g.name.take(96));out.writeBoolean(g.shown);out.writeBoolean(g.locked)
+                        out.writeInt(g.opacity);out.writeInt(g.blend)
+                    }
                     for(name in book.labels)out.writeUTF(name.take(64))
                     out.writeInt(book.layers.size);out.writeInt(book.index)
                     var textBytes=0
                     for(l in book.layers){
                         out.writeUTF(l.name.take(96));out.writeBoolean(l.shown);out.writeBoolean(l.locked)
                         out.writeBoolean(l.preserve);out.writeInt(l.opacity);out.writeInt(l.blend);out.writeInt(l.label)
+                        out.writeInt(l.folder);out.writeBoolean(l.clipped);out.writeUTF(l.kind.take(32))
+                        out.writeBoolean(l.lettering!=null)
+                        l.lettering?.let{txt->
+                            out.writeUTF(txt.text.take(4096));out.writeFloat(txt.x);out.writeFloat(txt.y)
+                            out.writeInt(txt.size);out.writeInt(txt.color);out.writeInt(txt.face)
+                            out.writeBoolean(txt.bold);out.writeBoolean(txt.centered)
+                        }
                         out.writeInt(l.passes.size)
                         for(pass in l.passes){
                             out.writeInt(pass.op);out.writeInt(pass.tracks.size)
                     for(st in pass.tracks) {
                         out.writeInt(st.color);out.writeFloat(st.speed);out.writeFloat(st.waveAmp)
                         out.writeInt(st.sparkCount);out.writeFloat(st.hueShift);out.writeBoolean(st.isErase)
+                        val profile=st.motionProfile
+                        out.writeInt(profile?.size?:0)
+                        profile?.forEach{out.writeFloat(it)}
                         val code=st.vmCode.toByteArray()
                         textBytes+=code.size
                         require(code.size<=131072 && textBytes<=16*1024*1024)
@@ -72,7 +108,7 @@ internal object ProjectReader {
                     out.flush();compressed.finish()
                 } finally { zip.end() }
                 val tail=DataOutputStream(stream)
-                tail.writeLong(offset);tail.writeLong(crc.value);tail.writeLong(LAYERS)
+                tail.writeLong(offset);tail.writeLong(crc.value);tail.writeLong(MOTION)
                 tail.flush();stream.fd.sync()
             }
             check(temp.renameTo(file)) { "Could not finalize project" }
@@ -85,9 +121,10 @@ internal object ProjectReader {
             it.seek(it.length()-24)
             val offset=it.readLong()
             val crc=it.readLong()
-            if(it.readLong()!=LAYERS)return null
+            val version=it.readLong()
+            if(version!=MOTION && version!=STUDIO && version!=LAYERS)return null
             require(offset in 8 until it.length()-24)
-            offset to crc
+            Triple(offset,crc,version)
         }
         val crc=CRC32()
         FileInputStream(f).use { file ->
@@ -102,14 +139,28 @@ internal object ProjectReader {
                 var textLimit=16*1024*1024
                 val paper=Paper(input.readBoolean(),input.readInt(),count(Papers.names.lastIndex),
                     count(256).also{require(it>=8)},count(100),input.readBoolean())
+                val folders=linkedMapOf<Int,Folder>()
+                if(tail.third!=LAYERS){
+                    paper.gradient=count(2);paper.second=input.readInt();paper.angle=count(360);paper.rule=input.readInt()
+                    repeat(count(128)){
+                        val id=count(Int.MAX_VALUE);require(id>0 && id !in folders)
+                        folders[id]=Folder(input.readUTF().take(96),input.readBoolean(),input.readBoolean(),count(100),count(Layers.names.lastIndex))
+                    }
+                }
                 val names=MutableList(16){input.readUTF().also{require(it.length<=64)}}
                 val num=count(128);require(num>0)
-                val book=Book(ArrayList(),count(num-1),paper,names)
+                val book=Book(ArrayList(),count(num-1),paper,names,folders)
                 var remainingBytes=(Runtime.getRuntime().maxMemory()/2).coerceAtMost(384L shl 20)
                 var passes=1024;var trackCount=16384
                 repeat(num){
                     val l=ArtLayer(input.readUTF().also{require(it.length<=96)},input.readBoolean(),input.readBoolean(),
                         input.readBoolean(),count(100),count(Layers.names.lastIndex),count(16),ArrayList())
+                    if(tail.third!=LAYERS){
+                        l.folder=count(Int.MAX_VALUE);require(l.folder==0 || l.folder in folders)
+                        l.clipped=input.readBoolean();l.kind=input.readUTF().take(32)
+                        if(input.readBoolean())l.lettering=Lettering(input.readUTF().take(4096),number(),number(),count(2048),
+                            input.readInt(),count(3),input.readBoolean(),input.readBoolean())
+                    }
                     book.layers.add(l)
                     val nPass=count(passes);require(nPass>0);passes-=nPass
                     repeat(nPass){
@@ -119,12 +170,17 @@ internal object ProjectReader {
                         repeat(amount){
                     val color=input.readInt();val speed=number();val wave=number(32768f)
                     val sparks=count(6);val hue=number();val erase=input.readBoolean()
+                    val fields=if(tail.third==MOTION)count(MotionControls.specs.size) else 0
+                    val profile=if(fields==0)null else FloatArray(MotionControls.specs.size){index->
+                        val spec=MotionControls.specs[index]
+                        if(index<fields)number().coerceIn(spec.low.toFloat(),spec.high.toFloat()) else spec.initial.toFloat()
+                    }
                     val codeBytes=ByteArray(count(min(131072,textLimit)))
                     textLimit-=codeBytes.size;input.readFully(codeBytes)
                     val code=String(codeBytes,Charsets.UTF_8)
                     // Never import a new executable brush program from a document.
                     require(MotionPrograms.lookup(code)>=0 || code in known)
-                    val st=TemporalAnimatedStroke(color,speed,wave,sparks,hue,code,erase)
+                    val st=TemporalAnimatedStroke(color,speed,wave,sparks,hue,code,erase,motionProfile=profile)
                     val n=count(remaining);remaining-=n
                     repeat(n){
                         val x=number();val y=number();val nx=number(1.01f);val ny=number(1.01f)

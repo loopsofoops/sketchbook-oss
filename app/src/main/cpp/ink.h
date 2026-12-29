@@ -65,7 +65,7 @@ inline int paint(Image im,const float* d,int count,uint32_t color,int mode,bool 
             uint32_t next=0xff000000u;
             for(int c=0;c<3;c++){
                 int shift=16-8*c,old=(carry>>shift)&255;
-                const float pickup=.12f+.18f*p;
+                const float pickup=.12f+.18f*p+.65f*grain;
                 src[c]=sum[3]<40?old:int(old*(1-pickup)+std::min(255.f,sum[c]*255.f/sum[3])*pickup+.5f);
                 next|=uint32_t(src[c])<<shift;
             }
@@ -107,7 +107,7 @@ inline int paint(Image im,const float* d,int count,uint32_t color,int mode,bool 
                         float stripe=noise(lane,91)*(1-t)+noise(lane+1,91)*t;
                         w*=.08f+.92f*sat((stripe-.18f)*1.45f);
                     }
-                    if(grain>0.f||mode==1||mode==5||mode==4){
+                    if((grain>0.f && mode!=8)||mode==1||mode==5||mode==4){
                         const float paper=noise(col,row)*.67f+noise(col/3,row/3)*.23f+noise(col/8,row/8)*.10f;
                         const float tooth=sat((paper-.44f+.24f*p)*3.8f);
                         const float strength=mode==4?.27f:std::min(1.f,grain*1.5f);

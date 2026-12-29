@@ -109,7 +109,8 @@ data class TemporalAnimatedStroke(
     val hueShift: Float,
     val vmCode: String = "",
     val isErase: Boolean = false,
-    val nodes: MotionNodes = MotionNodes()
+    val nodes: MotionNodes = MotionNodes(),
+    val motionProfile: FloatArray? = null
 ) {
     internal val kernel = MotionPrograms.lookup(vmCode)
     internal val hsl = ColorStudioState.colorToHsl(color)
@@ -146,6 +147,8 @@ data class SketchBrushItem(
     val defHardness: Float = hardness,
     val defSpacing: Float = spacing,
     val defRoundness: Float = roundness,
+    val defRotation:Float=rotation,val defParams:Map<String,String> = modParams,
+    val defSizeJitter:Float=sizeJitter,val defOpacityJitter:Float=opacityJitter,val defScatter:Float=scatterJitter,
     val defGrain: Float = grainStrength
 ) {
     fun resetToDefault() {
@@ -158,12 +161,10 @@ data class SketchBrushItem(
         opacityLightPressure = 40f
         spacing = defSpacing
         roundness = defRoundness
-        rotation = 0f
+        rotation = defRotation;modParams=defParams
         hardness = defHardness
         grainStrength = defGrain
-        sizeJitter = 0f
-        opacityJitter = 0f
-        scatterJitter = 0f
+        sizeJitter=defSizeJitter;opacityJitter=defOpacityJitter;scatterJitter=defScatter
     }
 }
 
@@ -326,7 +327,7 @@ object DefaultBrushCatalog {
             SketchBrushItem("b12", "Fine Airbrush", BrushIconStyle.AIRBRUSH, SketchBrushType.STANDARD, 65f, 45f, hardness = 12f, spacing = 8f),
             SketchBrushItem("b13", "Soft Airbrush", BrushIconStyle.AIRBRUSH, SketchBrushType.STANDARD, 120f, 35f, hardness = 8f, spacing = 8f),
             SketchBrushItem("b14", "Technical Pen", BrushIconStyle.TECHNICAL_PEN, SketchBrushType.STANDARD, 7f, 100f, hardness = 98f, spacing = 5f),
-            SketchBrushItem("b15", "Duplicate", BrushIconStyle.TECHNICAL_PEN, SketchBrushType.STANDARD, 28f, 100f, hardness = 95f, spacing = 6f),
+            SketchBrushItem("b15", "Studio Ink", BrushIconStyle.TECHNICAL_PEN, SketchBrushType.STANDARD, 28f, 100f, hardness = 95f, spacing = 6f),
             SketchBrushItem("b16", "Tattoo Inker", BrushIconStyle.DIAMOND_SHADER, SketchBrushType.STANDARD, 16f, 100f, hardness = 92f),
             SketchBrushItem("b17", "Fountain Pen", BrushIconStyle.FOUNTAIN_PEN, SketchBrushType.STANDARD, 15f, 100f, hardness = 96f, roundness = 45f, rotation = -30f),
             SketchBrushItem("b18", "Calligraphy Nib", BrushIconStyle.FOUNTAIN_PEN, SketchBrushType.STANDARD, 24f, 100f, hardness = 95f, roundness = 22f, rotation = -40f),
@@ -347,7 +348,7 @@ object DefaultBrushCatalog {
             SketchBrushItem("t1", "Textured Pencil", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 32f, 90f, hardness = 65f, grainStrength = 55f),
             SketchBrushItem("t2", "Grain Shader", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 48f, 85f, hardness = 55f, grainStrength = 70f),
             SketchBrushItem("t3", "Rough Graphite", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 36f, 88f, hardness = 60f, grainStrength = 65f),
-            SketchBrushItem("t4", "Duplicate", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 180.3f, 100f, hardness = 72f, grainStrength = 62f),
+            SketchBrushItem("t4", "Broad Graphite", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 180.3f, 100f, hardness = 72f, grainStrength = 62f),
             SketchBrushItem("t5", "Canvas Weave", BrushIconStyle.WOOD_PENCIL, SketchBrushType.STANDARD, 54f, 82f, hardness = 50f, grainStrength = 78f),
             SketchBrushItem("t6", "Neon Fractal", BrushIconStyle.TEXTURE_FRACTAL, SketchBrushType.GLOW, 75f, 90f, hardness = 35f, grainStrength = 60f),
             SketchBrushItem("t7", "Crosshatch Stamp", BrushIconStyle.TEXTURE_HATCH, SketchBrushType.STANDARD, 68f, 85f, spacing = 22f, grainStrength = 80f),
@@ -379,6 +380,8 @@ class SketchProjectState(
     var isSavedOnce: Boolean = false,
     var lastSavedPath: String? = null
 ) {
+    @Volatile internal var destination:String?=null
+    internal var reviewOverwrite=false
     internal var book=Book()
         set(value){field=value;layerCanvas=null;mix=null}
     internal val active get()=book.active
@@ -395,9 +398,9 @@ class SketchProjectState(
     }
     internal fun beginPaint(animated:Boolean,erase:Boolean):Boolean {
         val target=active
-        if(!target.shown || target.locked || erase && target.preserve)return false
+        if(!book.visible(target) || book.frozen(target) || erase && target.preserve)return false
         val op=when{
-            erase && (target.animated() || target.passes.size>1 || pass.op!=0)->2
+            erase && !animated && (target.animated() || target.passes.size>1 || pass.op!=0)->2
             target.preserve->1
             else->0
         }
@@ -416,8 +419,8 @@ class SketchProjectState(
         if(!canAdd() || book.layers.size>=128)return false
         val pixel=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
         pushUndoSnapshot()
-        book.layers.add(ArtLayer("Layer ${book.layers.size+1}",passes=mutableListOf(Pass(pixel))))
-        select(book.layers.lastIndex)
+        book.layers.add(book.index+1,ArtLayer("Layer ${book.layers.size+1}",folder=active.folder,passes=mutableListOf(Pass(pixel))))
+        select(book.index+1)
         isDirty=true
         return true
     }
@@ -448,7 +451,7 @@ class SketchProjectState(
     }
 
     fun hasAnimatedStrokes(): Boolean {
-        return book.layers.any{it.shown && it.animated()}
+        return book.layers.any{book.visible(it) && it.animated()}
     }
 
     fun calcMegapixels(): Float {

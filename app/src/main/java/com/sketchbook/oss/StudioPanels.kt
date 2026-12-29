@@ -32,8 +32,9 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
     private val thumbs=java.util.IdentityHashMap<ArtLayer,Bitmap>()
     private val vm by lazy{BrushShaderVM()}
     private val row get()=if(names)266f else 224f
-    private val height get()=min(host.height*1080f/max(1,host.width)-172f,110f+row*book.layers.size+163f).coerceAtLeast(310f)
-    private fun clamp() {scroll=scroll.coerceIn(0f,max(0f,110f+row*book.layers.size+163f-height))}
+    private val height get()=(host.height*1080f/max(1,host.width)-355f).coerceAtLeast(310f)
+    private val gap get()=max(0f,height-110f-row*book.layers.size-283f)
+    private fun clamp() {scroll=scroll.coerceIn(0f,max(0f,110f+row*book.layers.size+283f-height))}
     fun invalidateThumbs(){thumbs.clear();clamp();host.invalidate()}
     fun reset(){open=false;pinned=false;scroll=0f;captured=false;tool=0;symmetry=0;guide=0;host.brushAndColorModal.editingPaper=false;invalidateThumbs()}
     fun toggle(){open=!open;captured=false;invalidateThumbs()}
@@ -77,8 +78,8 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
         ink.color=if(on)blue else Color.WHITE;c.drawCircle(x,y,33f,ink)
         if(on){
             ink.color=Color.WHITE;icon.color=Color.WHITE
-            c.drawRoundRect(x-15,y-2,x+15,y+19,4f,4f,ink)
-            c.drawRoundRect(x-10,y-17,x+10,y+7,9f,9f,icon)
+            c.drawRect(x-15,y-2,x+15,y+19,ink)
+            c.drawRect(x-10,y-17,x+10,y+7,icon)
             ink.color=blue;c.drawCircle(x,y+8,3.5f,ink)
         }else for(j in 0..3)for(i in 0..3){
             ink.color=if((i+j)%2==0)dark else 0xffdce1e7.toInt()
@@ -89,22 +90,23 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
         if(!open)return
         clamp()
         c.save();c.scale(sx,sx);c.translate(815f,147f)
-        ink.color=0x26000000;c.drawRoundRect(-5f,4f,254f,height+10f,24f,24f,ink)
-        ink.color=0xfff5f6f8.toInt();c.drawRoundRect(0f,0f,249f,height,20f,20f,ink)
+        ink.color=0x26000000;c.drawRect(-5f,4f,254f,height+10f,ink)
+        ink.color=0xfff5f6f8.toInt();c.drawRect(0f,0f,249f,height,ink)
         ink.color=if(pinned)blue else 0xffe4e9ef.toInt();c.drawCircle(54f,52f,37f,ink)
         icon.color=if(pinned)Color.WHITE else dark
         c.save();c.rotate(if(pinned)0f else 35f,54f,52f)
         c.drawPath(Path().apply{moveTo(39f,34f);lineTo(69f,34f);moveTo(44f,34f);lineTo(44f,49f);lineTo(36f,57f);lineTo(72f,57f);lineTo(64f,49f);lineTo(64f,34f);moveTo(54f,57f);lineTo(54f,75f)},icon)
         c.restore()
         icon.color=dark;c.drawLine(172f,52f,216f,52f,icon);c.drawLine(194f,30f,194f,74f,icon)
-        ink.color=dark;for(i in 0..2)c.drawCircle(111f+i*13,52f,3.6f,ink)
-        c.save();c.clipRect(0f,105f,249f,height-8f)
-        var y=110f-scroll
+        Marks.draw(c,"layers",121f,52f,51f,dark)
+        c.save();c.clipRect(0f,105f,249f,height-283f)
+        var y=110f+gap-scroll
         ink.textAlign=Paint.Align.LEFT;ink.textSize=30f;ink.typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
         for(i in book.layers.indices.reversed()){
             if(y+row>105f && y<height){
                 val l=book.layers[i]
-                if(i==book.index){ink.color=0xffcfe5ff.toInt();c.drawRoundRect(7f,y,242f,y+row-4,15f,15f,ink)}
+                if(i==book.index){ink.color=0xffcfe5ff.toInt();c.drawRect(7f,y,242f,y+row-4,ink)}
+                ink.textSize=30f
                 if(names){
                     ink.color=dark
                     val label=l.name.take(ink.breakText(l.name,true,201f,null))
@@ -116,23 +118,71 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
                 ink.color=Color.WHITE;ink.alpha=if(l.shown)255 else 85
                 c.drawBitmap(thumb(l,t),null,r,ink);ink.alpha=255
                 icon.color=if(l.label>0)labels[l.label-1] else if(i==book.index)blue else 0xffc8cdd5.toInt()
-                icon.strokeWidth=if(l.label>0)8f else 4f;c.drawRoundRect(r,5f,5f,icon);icon.strokeWidth=4.5f
-                eye(c,56f,top+32,l.shown)
+                icon.strokeWidth=if(l.label>0)8f else 4f;c.drawRect(r,icon);icon.strokeWidth=4.5f
+                eye(c,56f,top+32,book.visible(l))
                 alpha(c,191f,top+166,l.preserve)
-                if(l.locked)alpha(c,191f,top+32,true)
+                if(book.frozen(l))alpha(c,191f,top+32,true)
+                if(l.folder!=0){ink.color=labels[(l.folder-1)%labels.size];c.drawRect(10f,y,18f,y+row-4,ink)}
+                if(l.opacity!=100){
+                    ink.color=0xd4293038.toInt();c.drawRect(87f,top+6,158f,top+46,ink)
+                    ink.color=Color.WHITE;ink.textSize=23f;c.drawText(l.opacity.toString()+"%",98f,top+34,ink)
+                }
+                if(l.clipped)Marks.draw(c,"clip",55f,top+100f,48f,blue)
+                if(l.lettering!=null)Marks.draw(c,"text",55f,top+166f,42f,dark)
+                val grip=if(i==book.index || drag==i)blue else 0xe6414850.toInt()
+                ink.color=grip;c.drawRect(68f,top+148,162f,top+204,ink)
+                ink.color=Color.WHITE;ink.textSize=23f;ink.textAlign=Paint.Align.CENTER
+                c.drawText("DRAG",115f,top+193,ink)
+                for(j in 0..1)c.drawRect(91f,top+156+j*7,139f,top+159+j*7,ink)
+                ink.textAlign=Paint.Align.LEFT
+                if(drag>=0 && i==target){icon.color=blue;icon.strokeWidth=8f;c.drawRect(8f,y+4,241f,y+row-8,icon);icon.strokeWidth=4.5f}
                 if(l.animated()){ink.color=blue;c.drawCircle(55f,top+167,18f,ink);ink.color=Color.WHITE;c.drawPath(Path().apply{
                     moveTo(50f,top+159);lineTo(63f,top+167);lineTo(50f,top+175);close()},ink)}
             }
             y+=row
         }
+        c.restore()
+        c.save()
+        y=height-283f
+        ink.color=0xffdedede.toInt();c.drawRect(0f,y,249f,y+2,ink)
         val rect=RectF(25f,y+12f,224f,y+137f)
         c.drawRect(rect,Papers.checker)
         c.save();c.translate(rect.left,rect.top);c.clipRect(0f,0f,199f,125f)
         Papers.draw(c,book.paper,199f,125f,host.modEngine.resolveUiPalette().paperTint);c.restore()
         icon.color=0xffc8ccd3.toInt();c.drawRect(rect,icon)
         eye(c,56f,y+44,book.paper.visible)
-        c.restore();c.restore()
+        ink.color=0xc632363c.toInt();c.drawRect(33f,y+81f,216f,y+130f,ink)
+        ink.color=Color.WHITE;ink.textSize=26f;c.drawText("Background",48f,y+115f,ink)
+        SketchIcons.drawTopIcon6ColorWheel(c,72f,y+209f,124f)
+        Marks.draw(c,"adjust",184f,y+209f,63f,dark)
+        ink.color=0xffd5d5d5.toInt();c.drawRect(126f,y+166,128f,y+252,ink)
+        c.restore()
+        if(drag in book.layers.indices){
+            ink.textSize=27f;ink.color=0xf02a2a2a.toInt()
+            c.drawRect(-460f,0f,0f,105f,ink)
+            ink.color=Color.WHITE;c.drawText("Drag up or down to move",-439f,42f,ink)
+            c.drawText("Slide left to swap",-439f,81f,ink)
+            val a=dragY.coerceIn(120f,height-70)
+            ink.color=0xee23272c.toInt();c.drawRect(-290f,a-72,-6f,a+72,ink)
+            val r=RectF(-275f,a-52,-171f,a+52)
+            c.drawRect(r,Papers.checker);c.drawBitmap(thumb(book.layers[drag],t),null,r,ink)
+            ink.color=Color.WHITE;ink.textSize=36f;c.drawText(if(swap)"Swap" else "Move",-145f,a+12f,ink)
+        }
+        c.restore()
     }
+    private var held=-1
+    private var drag=-1
+    private var target=-1
+    private var swap=false
+    private var dragY=0f
+    private val lift=Runnable{
+        if(captured && held in book.layers.indices){
+            drag=held;target=held
+            host.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            host.invalidate()
+        }
+    }
+    private fun slot(y:Float)=book.layers.lastIndex-floor((y+scroll-110-gap)/row).toInt()
     fun touch(e:MotionEvent,sx:Float):Boolean{
         val x=e.x/sx-815;val y=e.y/sx-147
         if(e.actionMasked==MotionEvent.ACTION_DOWN){
@@ -140,127 +190,275 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
             if(!captured && open && !pinned && !(e.y/sx<131 && e.x/sx in 810f..945f)){
                 open=false;host.invalidate()
             }
-            start=y;down=x;last=scroll
+            start=y;down=x;last=scroll;drag=-1;swap=false;held=-1
+            if(captured && y>=110 && y<height-283 && slot(y) in book.layers.indices){
+                held=slot(y);dragY=y
+                if(x in 60f..163f && (y+scroll-110-gap)%row>row-90)lift.run()
+                else host.postDelayed(lift,320)
+            }
         }
         if(!captured)return false
-        if(e.actionMasked==MotionEvent.ACTION_MOVE && start>105f){
-            scroll=last+start-y;clamp();host.invalidate()
+        if(e.pointerCount>1 || e.actionMasked==MotionEvent.ACTION_CANCEL){
+            host.removeCallbacks(lift);drag=-1;held=-1
+            if(e.actionMasked==MotionEvent.ACTION_CANCEL)captured=false
+            host.invalidate();return true
         }
-        if(e.actionMasked==MotionEvent.ACTION_CANCEL)captured=false
+        if(e.actionMasked==MotionEvent.ACTION_MOVE && start>105f && start<height-283f){
+            if(abs(y-start)>20 || abs(x-down)>20)host.removeCallbacks(lift)
+            if(drag>=0){
+                if(y<172)scroll-=28 else if(y>height-325)scroll+=28
+                clamp();dragY=y;swap=x<0
+                target=slot(y).coerceIn(book.layers.indices)
+            }else{scroll=last+start-y;clamp()}
+            host.invalidate()
+        }
         if(e.actionMasked==MotionEvent.ACTION_UP){
-            captured=false
+            host.removeCallbacks(lift);captured=false
+            if(drag>=0){
+                val from=drag;drag=-1
+                if(target!=from)reorder(from,target,swap)
+                host.invalidate();return true
+            }
             if(abs(y-start)>28f || abs(x-down)>32f)return true
             host.stopAgents()
             if(y<=105f)when{
-                x<92f->pinned=!pinned
-                x<157f->settings()
-                else->safe{if(doc.addLayer()){scroll=0f;RunLog.event("layer add")}else host.showBanner("Layer memory limit")}
+                x<87f->pinned=!pinned
+                x<158f->addMenu()
+                else->safe{addPixels(blank(),"Layer "+(book.layers.size+1))}
+            }else if(y>=height-283f){
+                val local=y-height+283
+                when{
+                    local<92f && x<92f->change("paper visibility"){book.paper.visible=!book.paper.visible}
+                    local>147 && x>126->background()
+                    else->host.brushAndColorModal.paperMenu()
+                }
             }else{
-                val pos=y+scroll-110
-                val idx=book.layers.lastIndex-floor(pos/row).toInt()
+                val pos=y+scroll-110-gap
+                val idx=slot(y)
                 if(idx in book.layers.indices){
                     val l=book.layers[idx];val local=pos%row-(if(names)42 else 0)
                     when{
-                        x<102 && local in 0f..92f->change("visibility"){l.shown=!l.shown}
-                        x>145 && local>130->change("preserve"){l.preserve=!l.preserve}
-                        else->{doc.select(idx);settings()}
+                        x<95 && local in 0f..92f->change("visibility"){l.shown=!l.shown}
+                        x>145 && local>130 && !book.frozen(l)->change("preserve"){l.preserve=!l.preserve}
+                        idx==book.index->settings()
+                        else->{doc.select(idx);host.session.changed()}
                     }
-                }else if(idx<0 && x<102 && pos-book.layers.size*row<97)change("paper visibility"){book.paper.visible=!book.paper.visible}
-                else if(idx<0)host.brushAndColorModal.paperMenu()
+                }
             }
             host.invalidate()
         }
         return true
     }
+    private fun reorder(from:Int,to:Int,exchange:Boolean){
+        val layers=book.layers
+        if(from !in layers.indices || to !in layers.indices || from==to)return
+        if(book.frozen(layers[from]) || book.frozen(layers[to])){host.showBanner("Unlock layers to move them");return}
+        change("reorder"){
+            val f=layers[from].folder;val g=layers[to].folder
+            if(exchange){
+                java.util.Collections.swap(layers,from,to)
+                layers[from].folder=f;layers[to].folder=g
+            }else{
+                val item=layers.removeAt(from)
+                item.folder=g;layers.add(to,item)
+            }
+            doc.select(to)
+        }
+    }
     private fun safe(job:()->Unit){
         try{job()}catch(e:OutOfMemoryError){RunLog.error("layer memory",e);host.showBanner("Not enough memory")}
     }
-    private fun change(action:String,op:()->Unit){
+    fun change(action:String,op:()->Unit){
         if(host.isSavingInProgress)return
-        host.stopAgents();doc.pushUndoSnapshot();op();doc.isDirty=true
-        invalidateThumbs();RunLog.event("layer $action index=${book.index} count=${book.layers.size}")
-    }
-    private fun menu(title:String,options:List<String>,choose:(Int)->Unit){
-        AlertDialog.Builder(ctx).setTitle(title).setItems(options.toTypedArray()){_,i->safe{choose(i)}}.show()
+        host.stopAgents();doc.pushUndoSnapshot();op();book.tidy();doc.isDirty=true
+        invalidateThumbs();host.session.changed();host.desk.lapse.capture();RunLog.event("layer $action index=${book.index} count=${book.layers.size}")
     }
     private fun ask(title:String,go:()->Unit){
-        AlertDialog.Builder(ctx).setMessage(title).setNegativeButton("Cancel",null).setPositiveButton("Continue"){_,_->safe(go)}.show()
+        val p=Palette(host,title,"Undo is available after this edit.")
+        p.button("Cancel",false){};p.button("Continue",true,go);p.show()
     }
-    private fun settings(){
-        val l=doc.active
-        val list=mutableListOf("Rename","Opacity    ${l.opacity}%","Blend    ${Layers.names[l.blend]}","Label    "+(book.labels.getOrNull(l.label-1)?:"None"),
-            if(l.locked)"Unlock layer" else "Lock layer",if(l.preserve)"Free transparency" else "Lock transparency",
-            if(l.shown)"Hide" else "Show","Duplicate","Move up","Move down","Move to top","Move to bottom","Solo / show all")
-        if(!l.locked)list.addAll(listOf("Flip horizontal","Flip vertical","Clear layer","Delete layer","Merge down","Bake current frame","Adjust color"))
-        menu(l.name,list){i->
-            val at=book.index
-            when(i){
-                0->host.showSimpleInputModal("Layer name",l.name){n->if(n.isNotBlank())change("rename"){l.name=n.trim().take(96)}}
-                1->{
-                    val slider=SeekBar(ctx).apply{max=100;progress=l.opacity}
-                    val d=AlertDialog.Builder(ctx).setTitle("Opacity   ${l.opacity}%").setView(slider).setPositiveButton("Done",null).show()
-                    var first=true
-                    slider.setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
-                        override fun onProgressChanged(bar:SeekBar?,value:Int,user:Boolean){
-                            if(!user)return
-                            if(first){first=false;change("opacity"){l.opacity=value}}else l.opacity=value
-                            d.setTitle("Opacity   $value%");host.invalidate()
-                        }
-                        override fun onStartTrackingTouch(b:SeekBar?){}
-                        override fun onStopTrackingTouch(b:SeekBar?){}
-                    })
-                }
-                2->AlertDialog.Builder(ctx).setTitle("Blend mode").setSingleChoiceItems(Layers.names,l.blend){d,m->
-                    change("blend $m"){l.blend=m};d.dismiss()}.show()
-                3->label(l)
-                4->change("lock"){l.locked=!l.locked}
-                5->change("preserve"){l.preserve=!l.preserve}
-                6->change("visibility"){l.shown=!l.shown}
-                7->{
-                    if(!doc.canAdd(l.passes.size) || book.layers.size>=128){host.showBanner("Layer memory limit");return@menu}
-                    val copy=l.copy(name=(l.name.take(90)+" copy"),passes=l.passes.mapTo(ArrayList()){p->
-                        Pass(p.pixels!!.copy(Bitmap.Config.ARGB_8888,true),p.tracks.mapTo(ArrayList()){it.deepCopy()},p.op)})
-                    change("duplicate"){book.layers.add(at+1,copy);doc.select(at+1)}
-                }
-                in 8..11->{
-                    val dest=when(i){8->at+1;9->at-1;10->book.layers.lastIndex;else->0}
-                    if(dest in book.layers.indices && dest!=at)change("reorder"){book.layers.removeAt(at);book.layers.add(dest,l);doc.select(dest)}
-                }
-                12->change("solo"){val all=l.shown && book.layers.count{it.shown}==1;book.layers.forEach{it.shown=all || it===l}}
-                13,14->flip(l,i==13)
-                15->ask("Clear this layer?"){val fresh=blank();change("clear"){l.passes.clear();l.passes.add(Pass(fresh));doc.select(at)}}
-                16->if(book.layers.size==1)host.showBanner("Keep one layer") else ask("Delete this layer?"){
-                    change("delete"){book.layers.removeAt(at);doc.select(min(at,book.layers.lastIndex))}}
-                17->{
-                    val lower=book.layers.getOrNull(at-1)
-                    if(lower==null || lower.locked || !lower.shown || !l.shown || lower.blend!=0 || l.blend!=0 ||
-                        l.opacity!=100 || lower.opacity!=100 || l.passes.any{it.op!=0 || it.tracks.any{st->st.isErase}})
-                        host.showBanner("Merge needs two visible, unlocked normal layers at 100% without upper masks")
-                    else change("merge"){lower.passes.addAll(l.passes);book.layers.removeAt(at);doc.select(at-1)}
-                }
-                19->adjust()
-                18->ask("Replace this layer’s animation with the current frame?"){
-                    val b=blank();Layers.layer(Canvas(b),doc,l,host.now(),vm)
-                    change("bake"){l.passes.clear();l.passes.add(Pass(b));doc.select(at)}}
+    fun addPixels(b:Bitmap,name:String,kind:String="Paint",lettering:Lettering?=null){
+        check(doc.canAdd() && book.layers.size<128){"Layer memory limit"}
+        val l=ArtLayer(name.take(96),passes=mutableListOf(Pass(b)),folder=doc.active.folder,kind=kind,lettering=lettering)
+        change("add"){book.layers.add(book.index+1,l);doc.select(book.index+1)}
+        scroll=max(0f,(book.layers.lastIndex-book.index)*row);clamp()
+    }
+    private fun addMenu(){
+        val p=Palette(host,"Add layer","Inserted above the active layer")
+        fun fresh(name:String,kind:String="Paint",mode:Int=0,clip:Boolean=false){
+            addPixels(blank(),name,kind);doc.active.blend=mode;doc.active.clipped=clip
+        }
+        p.grid(listOf(
+            Card("Paint","pen"){fresh("Layer "+(book.layers.size+1))},
+            Card("Image","image"){(ctx as? MainActivity)?.importLayer()},
+            Card("Text","text"){host.desk.textAt(PointF(doc.width*.5f,doc.height*.5f))},
+            Card("Clipping mask","clip"){fresh("Clipped paint",clip=true)},
+            Card("Alpha mask","alpha"){fresh("Alpha mask","Mask",1)},
+            Card("Inverse mask","hidden"){fresh("Inverse mask","Mask",2)},
+            Card("Group","group"){groupMenu()},
+            Card("Solid color","fill"){addPixels(blank().apply{eraseColor(host.brushAndColorModal.colorState.currentColor)},"Color fill")},
+            Card("Visible copy","layers"){addPixels(host.desk.composite(),"Visible copy","Image")}
+        ))
+        p.show()
+    }
+    fun settings(){
+        val l=doc.active;val at=book.index
+        val d=host.desk;val unlocked=!book.frozen(l)
+        val f=book.groups[l.folder]
+        val p=Palette(host,l.name,"${at+1} / ${book.layers.size}    •    "+(if(l.animated())"Motion" else l.kind)+(f?.let{"    /    "+it.name}?:""))
+        val lower=book.layers.getOrNull(at-1)
+        val canMerge=unlocked && lower!=null && !book.frozen(lower) && lower.folder==l.folder && lower.shown && l.shown
+        val hidden=book.layers.filter{!it.shown && !book.frozen(it)}
+        p.grid(listOf(
+            Card("Copy","copy"){d.copy(false)},
+            Card("Cut","cut",enabled=unlocked){d.copy(true)},
+            Card("Paste","paste",enabled=d.clipboard!=null){d.paste()},
+            Card("Duplicate","duplicate"){
+                check(doc.canAdd(l.passes.size) && book.layers.size<128){"Layer memory limit"}
+                val clone=l.copy(name=l.name.take(89)+" copy",locked=false,passes=l.passes.mapTo(ArrayList()){pass->
+                    Pass(pass.pixels?.copy(Bitmap.Config.ARGB_8888,true),pass.tracks.mapTo(ArrayList()){it.deepCopy()},pass.op)})
+                change("duplicate"){book.layers.add(at+1,clone);doc.select(at+1)}
+            },
+            Card("Clear","clear",enabled=unlocked){ask("Clear this layer?"){d.clearLayer()}},
+            Card("Merge down","merge",enabled=canMerge){merge()},
+            Card("Delete hidden","hidden",enabled=hidden.isNotEmpty() && hidden.size<book.layers.size){
+                ask("Delete "+hidden.size+" hidden layers?"){change("delete hidden"){
+                    book.layers.removeAll{!it.shown && !book.frozen(it)}
+                    doc.select(max(0,book.layers.indexOfFirst{it===l}))
+                }}
+            },
+            Card("Delete","trash",enabled=unlocked && book.layers.size>1){ask("Delete "+l.name+"?"){
+                change("delete"){book.layers.removeAt(at);doc.select(min(at,book.layers.lastIndex))}
+            }},
+            Card(if(l.locked)"Unlock" else "Lock layer","lock",l.locked){change("lock"){l.locked=!l.locked}},
+            Card("Lock alpha","alpha",l.preserve,unlocked){change("preserve"){l.preserve=!l.preserve}},
+            Card("Adjust","adjust",enabled=unlocked){Effects.menu(host)},
+            Card("Clip to base","clip",l.clipped,unlocked && lower!=null && lower.folder==l.folder){change("clip"){l.clipped=!l.clipped}},
+            Card(if(f==null)"Make group" else "Group","group",f!=null){groupMenu()},
+            Card("Rename","text"){host.showSimpleInputModal("Layer name",l.name){name->if(name.isNotBlank())change("name"){l.name=name.take(96)}}},
+            Card("Transform","move",enabled=unlocked){d.transform()},
+            Card(if(l.shown)"Hide" else "Show","hidden",!l.shown){change("visible"){l.shown=!l.shown}}
+        ),4)
+        var first=true
+        p.slider("Opacity",l.opacity,0,100,"%"){v->
+            if(first){change("opacity"){l.opacity=v};first=false}else{l.opacity=v;host.session.changed()}
+        }
+        p.row("Blending",Layers.names[l.blend],"shape"){blend(l.blend){l.blend=it}}
+        p.row("Color label",if(l.label==0)"None" else "",swatch=labels.getOrNull(l.label-1)?:Color.WHITE){label(l)}
+        if(l.lettering!=null && unlocked)p.row("Edit type",code="text"){d.textAt(PointF(),l.lettering)}
+        p.section("Layer options")
+        p.grid(listOf(
+            Card("Solo / all","hidden"){change("solo"){val all=l.shown && book.layers.count{it.shown}==1;book.layers.forEach{it.shown=all || it===l}}},
+            Card("Rasterize","image",enabled=unlocked){ask("Keep only the current frame?"){d.replacePixels(d.layerImage())}},
+            Card("Flip across","flip",enabled=unlocked){flip(l,true)},
+            Card("Flip down","swap",enabled=unlocked){flip(l,false)},
+            Card("Layer names","text",names){toggleNames()},
+            Card("Add type","add"){addMenu()}
+        ))
+        p.show()
+    }
+    private fun blend(current:Int,set:(Int)->Unit){
+        val p=Palette(host,"Blend mode",up={settings()})
+        Layers.names.forEachIndexed{i,n->
+            when(i){0->p.section("Composite");3->p.section("Darken");7->p.section("Lighten");13->p.section("Contrast");16->p.section("Color");20->p.section("Difference")}
+            p.row(n,on=i==current){change("blend"){set(i)}}
+        }
+        p.show()
+    }
+    private fun merge(){
+        val at=book.index;val top=doc.active;val bottom=book.layers[at-1]
+        if(top.blend==0 && bottom.blend==0 && top.opacity==100 && bottom.opacity==100 &&
+            !top.clipped && !bottom.clipped && top.passes.none{it.op!=0 || it.tracks.any{st->st.isErase}}){
+            change("merge"){bottom.passes.addAll(top.passes);bottom.lettering=null;bottom.kind="Paint";book.layers.removeAt(at);doc.select(at-1)}
+        }else ask("Merge as pixels at the current frame?"){
+            val b=blank()
+            val temp=SketchProjectState("Merge",doc.width,doc.height)
+            temp.book=Book(mutableListOf(bottom.copy(folder=0,clipped=false),top.copy(folder=0)),paper=Paper(visible=false))
+            temp.frame(b,host.now(),vm)
+            change("merge"){
+                book.layers[at-1]=ArtLayer(bottom.name,folder=bottom.folder,passes=mutableListOf(Pass(b)),clipped=bottom.clipped)
+                book.layers.removeAt(at);doc.select(at-1)
             }
         }
     }
-    private fun label(l:ArtLayer){
-        val box=LinearLayout(ctx).apply{orientation=LinearLayout.VERTICAL}
-        val d=AlertDialog.Builder(ctx).setTitle("Layer label").setView(ScrollView(ctx).apply{addView(box)})
-            .setNegativeButton("None"){_,_->change("label"){l.label=0}}.create()
-        for(i in labels.indices){
-            val line=LinearLayout(ctx).apply{gravity=Gravity.CENTER_VERTICAL;setPadding(dp(20),0,dp(12),0)}
-            line.addView(View(ctx).apply{background=android.graphics.drawable.GradientDrawable().apply{setColor(labels[i]);cornerRadius=dp(4).toFloat()}},dp(20),dp(20))
-            val name=TextView(ctx).apply{text=book.labels[i];textSize=16f;setTextColor(if(l.label==i+1)blue else dark);setPadding(dp(14),0,0,0)}
-            line.addView(name,LinearLayout.LayoutParams(0,-2,1f))
-            line.setOnClickListener{change("label"){l.label=i+1};d.dismiss()}
-            line.addView(TextView(ctx).apply{text="Rename";setTextColor(blue);gravity=Gravity.CENTER
-                setOnClickListener{host.showSimpleInputModal("Label name",book.labels[i]){v->if(v.isNotBlank())change("label rename"){book.labels[i]=v.trim().take(64);name.text=book.labels[i]}}}},dp(76),dp(48))
-            box.addView(line)
+    private fun groupMenu(){
+        val l=doc.active;val at=book.index;val id=l.folder;val g=book.groups[id]
+        val p=Palette(host,g?.name?:"Layer group","Grouped layers blend together before compositing.",up={settings()})
+        val members=book.layers.indices.filter{book.layers[it].folder==id}
+        if(g==null){
+            fun make(below:Boolean){
+                change("group"){
+                    val key=(book.groups.keys.maxOrNull()?:0)+1
+                    book.groups[key]=Folder("Group $key");l.folder=key
+                    if(below)book.layers[at-1].folder=key
+                }
+            }
+            p.row("Group this layer",code="group"){make(false)}
+            if(at>0 && book.layers[at-1].folder==0)p.row("Group with layer below",code="layers"){make(true)}
+            for(key in listOfNotNull(book.layers.getOrNull(at-1)?.folder,book.layers.getOrNull(at+1)?.folder).distinct()){
+                book.groups[key]?.let{other->p.row("Join "+other.name,code="add"){change("join"){l.folder=key}}}
+            }
+        }else{
+            p.slider("Group opacity",g.opacity,0,100,"%"){v->
+                if(g.opacity!=v){if(!groupSlide){change("group opacity"){g.opacity=v};groupSlide=true}else{g.opacity=v;host.session.changed()}}
+            }
+            groupSlide=false
+            p.row("Blending",Layers.names[g.blend]){blend(g.blend){g.blend=it}}
+            p.row("Rename",code="text"){host.showSimpleInputModal("Group name",g.name){v->if(v.isNotBlank())change("rename"){g.name=v.take(96)}}}
+            p.row("Visible",code="hidden",on=g.shown){change("group"){g.shown=!g.shown}}
+            p.row("Locked",code="lock",on=g.locked){change("group"){g.locked=!g.locked}}
+            for(index in listOf(members.first()-1,members.last()+1)){
+                book.layers.getOrNull(index)?.takeIf{it.folder==0}?.let{other->p.row("Include "+other.name,code="add"){change("join"){other.folder=id}}}
+            }
+            p.row("Remove active layer",code="move"){change("leave"){
+                l.folder=0;book.layers.removeAt(at);book.layers.add(members.last(),l);doc.select(members.last())
+            }}
+            p.row("Ungroup",code="layers"){change("ungroup"){members.forEach{book.layers[it].folder=0}}}
         }
-        d.show()
+        p.show()
     }
+    private var groupSlide=false
+    private fun label(l:ArtLayer){
+        val p=Palette(host,"Color label",up={settings()})
+        p.row("None",on=l.label==0){change("label"){l.label=0}}
+        labels.forEachIndexed{i,color->
+            p.row(book.labels[i],swatch=color,on=l.label==i+1){change("label"){l.label=i+1}}
+        }
+        if(l.label!=0)p.button("Rename selected label"){
+            host.showSimpleInputModal("Label",book.labels[l.label-1]){v->if(v.isNotBlank())change("label"){book.labels[l.label-1]=v.take(64)}}
+        }
+        p.show()
+    }
+    fun background(){
+        val paper=book.paper;val color=host.brushAndColorModal.colorState
+        val p=Palette(host,"Background","Paper, gradients and texture")
+        var sliding=false
+        fun edit(op:()->Unit){if(!sliding){change("paper",op);sliding=true}else{op();host.session.changed()}}
+        p.row("Paper color",swatch=if(paper.custom)paper.color else host.modEngine.resolveUiPalette().paperTint){host.brushAndColorModal.paperMenu()}
+        p.row("Transparent background",code="alpha",on=!paper.visible){change("paper"){paper.visible=!paper.visible}}
+        p.grid(listOf("Solid","Linear","Radial").mapIndexed{i,n->Card(n,listOf("box","line","circle")[i],paper.gradient==i){
+            change("gradient"){paper.gradient=i;paper.visible=true};background()
+        }})
+        if(paper.gradient!=0){
+            p.row("End color","Use ink",swatch=paper.second){change("color"){paper.second=color.currentColor};background()}
+            p.row("Reverse colors",code="swap"){change("gradient"){
+                val old=if(paper.custom)paper.color else host.modEngine.resolveUiPalette().paperTint
+                paper.color=paper.second;paper.custom=true;paper.second=old
+            };background()}
+            if(paper.gradient==1)p.slider("Direction",paper.angle,0,360,"°"){edit{paper.angle=it}}
+        }
+        p.section("Texture")
+        p.grid(Papers.names.mapIndexed{i,n->Card(n,listOf("box","paper","alpha","line","perspective","layers","star","add","paper","ruler")[i],paper.pattern==i){
+            change("texture"){paper.pattern=i;paper.visible=true};background()
+        }})
+        if(paper.pattern!=0){p.slider("Spacing",paper.pitch,8,256," px"){edit{paper.pitch=it}}
+        p.slider("Strength",paper.strength,0,100,"%"){edit{paper.strength=it}}
+        p.row("Rule color",if(paper.rule==0)"Use ink" else "Auto",swatch=paper.rule){change("rule"){paper.rule=if(paper.rule==0)color.currentColor else 0}}
+        }
+        p.button("Reset paper",false){change("paper"){doc.book=book.copy(paper=Paper())}}
+        p.button("Done"){};p.show()
+    }
+
     private fun dp(n:Int)=(n*ctx.resources.displayMetrics.density).roundToInt()
     private fun blank()=Bitmap.createBitmap(doc.width,doc.height,Bitmap.Config.ARGB_8888)
     private fun flip(l:ArtLayer,x:Boolean){
@@ -279,67 +477,20 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
             }
             Pass(b,tracks,p.op)
         }
-        change("mirror"){l.passes.clear();l.passes.addAll(result);doc.select(book.index)}
+        change("mirror"){l.lettering=null;l.kind="Paint";l.passes.clear();l.passes.addAll(result);doc.select(book.index)}
     }
-    private val forms=listOf("Freehand","Line","Rectangle","Ellipse","Circle","Triangle","Hexagon","Star","Text","Flood fill","Fill layer")
-    private val mirrors=listOf("Off","Vertical axis","Horizontal axis","Four quadrants","Radial × 6","Radial × 12")
     private val grids=listOf("Off","Thirds","Center","Golden ratio","Diagonals","Safe area")
     fun insertImage(data:ImportResult,name:String)=safe{
         host.stopAgents()
         if(LayerEdits.insert(doc,name,data)){
-            scroll=0f;open=true;invalidateThumbs()
+            scroll=0f;open=true;invalidateThumbs();host.session.changed()
             RunLog.event("layer image ${data.bitmap.width}x${data.bitmap.height}")
             if(data.book!=null || data.strokes.isNotEmpty())host.showBanner("Inserted current frame as an image")
         }else host.showBanner("Layer memory limit")
     }
-    private fun adjust(){
-        if(doc.active.locked || !doc.active.shown){host.showBanner("Choose an unlocked visible layer");return}
-        if(!doc.canAdd(doc.active.passes.size)){host.showBanner("Layer memory limit");return}
-        menu("Adjust layer",LayerEdits.filters){i->
-            host.stopAgents()
-            LayerEdits.adjust(doc,i,host.brushAndColorModal.colorState.currentColor)
-            invalidateThumbs();RunLog.event("layer adjustment $i")
-        }
-    }
-    fun tools(){
-        val panel=LinearLayout(ctx).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(12),dp(8),dp(12),dp(16))}
-        val d=AlertDialog.Builder(ctx).setView(ScrollView(ctx).apply{addView(panel)}).create()
-        fun section(s:String){
-            panel.addView(TextView(ctx).apply{text=s;textSize=13f;setTextColor(0xff677384.toInt());setPadding(dp(10),dp(12),0,dp(6));letterSpacing=.08f})
-        }
-        fun grid(items:List<String>,selected:Int=-1,click:(Int)->Unit){
-            val grid=GridLayout(ctx).apply{columnCount=2}
-            for((i,item)in items.withIndex()){
-                val label=TextView(ctx).apply{
-                    text=item;gravity=Gravity.CENTER;textSize=15f
-                    setTextColor(if(i==selected)Color.WHITE else dark)
-                    background=android.graphics.drawable.GradientDrawable().apply{cornerRadius=dp(10).toFloat();setColor(if(i==selected)blue else 0xffedf1f6.toInt())}
-                    setOnClickListener{d.dismiss();click(i);host.invalidate()}
-                }
-                grid.addView(label,GridLayout.LayoutParams().apply{columnSpec=GridLayout.spec(i%2,1f);rowSpec=GridLayout.spec(i/2)
-                    width=0;height=dp(49);val m=dp(3);setMargins(m,m,m,m)})
-            }
-            panel.addView(grid,LinearLayout.LayoutParams(-1,-2))
-        }
-        section("DRAW")
-        grid(forms,tool){tool=it;host.showBanner(forms[it])}
-        section("ASSIST")
-        grid(listOf("Symmetry","Guides","Pick color","Fit canvas","Background","Layers")){
-            when(it){
-                0->menu("Symmetry",mirrors){symmetry=it;host.invalidate()}
-                1->menu("Guides",grids){guide=it;host.invalidate()}
-                2->host.activateOnCanvasEyedropper()
-                3->host.resetCanvasTransform()
-                4->host.brushAndColorModal.paperMenu()
-                5->{open=true;invalidateThumbs()}
-            }
-        }
-        section("LAYER")
-        grid(listOf("Insert image","Adjust color")){
-            if(it==0)(ctx as? MainActivity)?.importLayer() else adjust()
-        }
-        d.show()
-    }
+    fun tools()=host.desk.tools()
+    fun gridOff(){guide=0;host.invalidate()}
+    fun cycleGrid(){guide=(guide+1)%grids.size;host.showBanner(grids[guide]);host.invalidate()}
     fun guides(c:Canvas,r:RectF,scale:Float){
         if(guide==0 && symmetry==0)return
         val w=r.width();val h=r.height()
@@ -361,6 +512,11 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
     }
     fun points(first:PointF,end:PointF):List<PointF>{
         val dx=end.x-first.x;val dy=end.y-first.y
+        if(tool==11 || tool==12)return (1..240).map{i->
+            val t=i/240f;val a=t*6.2831853f*(if(tool==11)3 else 1)
+            val r=if(tool==11)t else abs(sin(4*a))
+            PointF(first.x+r*(dx*cos(a)-dy*sin(a)),first.y+r*(dy*cos(a)+dx*sin(a)))
+        }
         if(tool !in 2..7)return listOf(end)
         val result=ArrayList<PointF>()
         fun vertex(p:PointF){result.add(p);result.add(p)}
@@ -378,47 +534,5 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
             }
         }
         vertex(first);return result
-    }
-    fun place(pt:PointF){
-        val color=host.brushAndColorModal.colorState.currentColor
-        val brush=host.brushAndColorModal.selectedBrush()
-        val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{this.color=color;alpha=(brush.opacity*2.55f).roundToInt().coerceIn(0,255)}
-        fun draw(mark:(Canvas)->Unit)=safe{
-            host.stopAgents()
-            if(doc.beginPaint(false,false)){
-                doc.history.touch(0f,0f,doc.width.toFloat(),doc.height.toFloat())
-                mark(doc.raster());invalidateThumbs()
-            }else host.showBanner("Layer unavailable")
-        }
-        when(tool){
-            8->host.showSimpleInputModal("Text",""){value->
-                if(value.isNotBlank())draw{paint.textSize=brush.size.coerceAtLeast(12f);it.drawText(value,pt.x,pt.y,paint)}
-            }
-            9->safe{
-                if(doc.width*doc.height>10000000){host.showBanner("Fill limit • 10 MP");return@safe}
-                val w=doc.width;val h=doc.height
-                val x=pt.x.toInt();val y=pt.y.toInt()
-                if(x !in 0 until w || y !in 0 until h)return@safe
-                val sample=blank()
-                Layers.layer(Canvas(sample),doc,doc.active,host.now(),vm)
-                val data=IntArray(w*h)
-                sample.getPixels(data,0,w,0,0,w,h);sample.recycle()
-                val target=data[y*w+x];val seen=BooleanArray(w*h)
-                val todo=IntArray(w*h);var n=0
-                fun add(i:Int){if(!seen[i] && data[i]==target){seen[i]=true;todo[n++]=i}}
-                add(y*w+x)
-                while(n>0){
-                    val i=todo[--n]
-                    if(i%w!=0)add(i-1)
-                    if(i%w<w-1)add(i+1)
-                    if(i>=w)add(i-w)
-                    if(i<data.size-w)add(i+w)
-                }
-                for(i in data.indices)data[i]=if(seen[i])paint.color else 0
-                val fill=blank();fill.setPixels(data,0,w,0,0,w,h)
-                draw{it.drawBitmap(fill,0f,0f,null)};fill.recycle()
-            }
-            10->draw{it.drawColor(paint.color)}
-        }
     }
 }

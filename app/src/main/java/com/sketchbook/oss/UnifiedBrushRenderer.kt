@@ -298,8 +298,33 @@ object UnifiedBrushRenderer {
 
         history?.disc(drawX,drawY,rad * if (brush.brushType==SketchBrushType.GLOW) 1.9f else 1.1f)
         if(history!=null && smudgeBitmap!=null && brush.modMode.isEmpty() &&
-            brush.brushType!=SketchBrushType.GLOW && brush.id.startsWith("b") &&
+            brush.brushType!=SketchBrushType.GLOW && (brush.id.startsWith("b") || brush.iconStyle==BrushIconStyle.WOOD_PENCIL) &&
             ink.add(smudgeBitmap,brush,drawX,drawY,rad,dabAlpha,pClamped,baseColor,isEraseMode,smudgeCarryColorHolder)) return
+        if(brush.iconStyle in listOf(BrushIconStyle.TEXTURE_HATCH,BrushIconStyle.TEXTURE_FROST,BrushIconStyle.TEXTURE_SPLATTER)
+                && brush.modMode=="" && brush.brushType==SketchBrushType.STANDARD){
+            canvas.save();canvas.translate(drawX,drawY);canvas.rotate(brush.rotation)
+            canvas.scale(1f,(brush.roundness*.01f).coerceIn(.12f,1f))
+            val p=strokeLinePaint;p.shader=null;p.xfermode=activeXfer
+            p.color=Color.argb(dabAlpha,cr,cg,cb)
+            p.strokeWidth=max(.6f,rad*(.015f+brush.hardness*.00068f))
+            when(brush.iconStyle){
+                BrushIconStyle.TEXTURE_HATCH->repeat(9){i->
+                    val dy=(i-4)*rad*.21f;val dx=kotlin.math.sqrt(max(0f,rad*rad-dy*dy))
+                    canvas.drawLine(-dx,dy,dx,dy,p)
+                }
+                BrushIconStyle.TEXTURE_FROST->repeat(6){
+                    canvas.drawLine(0f,0f,0f,rad,p)
+                    for(k in 1..3)for(sign in listOf(-1,1))canvas.drawLine(0f,k*rad*.22f,sign*rad*.18f,(k*.22f+.16f)*rad,p)
+                    canvas.rotate(60f)
+                }
+                else->repeat(17){j->
+                    val a=nextRand01(j+5)*6.283185f;val d=nextRand01(j+41)*rad*.85f
+                    p.strokeWidth=rad*(.025f+nextRand01(j+82)*.22f)*(.25f+brush.hardness*.0075f)
+                    canvas.drawPoint(cos(a)*d,sin(a)*d,p)
+                }
+            }
+            p.xfermode=null;canvas.restore();return
+        }
         when (brush.brushType) {
             SketchBrushType.SMUDGE -> {
                 var sCol = baseColor
@@ -309,7 +334,7 @@ object UnifiedBrushRenderer {
                     val sampled = smudgeBitmap.getPixel(sxInt, syInt)
                     val prev = smudgeCarryColorHolder[0]
                     if (Color.alpha(sampled) > 10) {
-                        val mix = 0.30f
+                        val mix = 0.12f+brush.grainStrength*.007f
                         val mr = (Color.red(prev) * (1f - mix) + Color.red(sampled) * mix).toInt()
                         val mg = (Color.green(prev) * (1f - mix) + Color.green(sampled) * mix).toInt()
                         val mb = (Color.blue(prev) * (1f - mix) + Color.blue(sampled) * mix).toInt()

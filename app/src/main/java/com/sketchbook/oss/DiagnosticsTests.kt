@@ -188,7 +188,7 @@ internal object DiagnosticsTests {
                 if(Build.VERSION.SDK_INT>=34)test("hardware mesh"){exerciseMesh(tracks)}
                 for(web in listOf(false,true))test(if(web)"WebM" else "MP4"){
                     ProjectStorageManager.encodeHighBitrateVideo(ctx,"check",192,192,b,tracks,Color.WHITE,
-                        0f,.5f,web,{_,_->},true).getOrThrow()
+                        0f,if(web).5f else 3.5f,web,{_,_->},true).getOrThrow()
                 }
                 for(web in listOf(false,true)) test(if(web)"screen-size WebM" else "screen-size MP4"){
                     val (w,h)=SketchProjectState.getHardwareScreenResolution(ctx)

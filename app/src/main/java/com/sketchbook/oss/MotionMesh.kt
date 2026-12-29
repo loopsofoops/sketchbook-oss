@@ -38,7 +38,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
             val mode=s.kernel
             if(s.nodes.size==0)continue
             val cost=if(mode<0)0 else s.nodes.size.toLong()*parts[mode]*(if(mode==1)268L else 204L)
-            if(mode<0 || parts[mode]==0 || disabled[mode] || cost+budget>36L*1024*1024){
+            if(s.motionProfile!=null || mode<0 || parts[mode]==0 || disabled[mode] || cost+budget>36L*1024*1024){
                 fallback+=s.nodes.size
                 vm.motion.render(c,null,strokes,bitmap,time,n,n+1)
                 continue
@@ -73,7 +73,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                                 bytes-=iter.next().value.cost;iter.remove()
                             }
                         }
-                        entry.mesh.setFloatUniform("clockPx",time,px)
+                        entry.mesh.setFloatUniform("clockPx",if(mode==0)time else time*s.speed/3.8f,px)
                         c.drawMesh(entry.mesh,BlendMode.DST,paint)
                         drawn=true;submitted+=count;batches++
                     }

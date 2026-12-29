@@ -32,7 +32,7 @@ internal object RunLog {
     @Volatile private var stalled=false
     @Volatile private var active="launch"
     @Volatile private var lastScene=""
-    @Volatile var status="Waiting for self-test"
+    @Volatile var status="Manual diagnostics available"
         private set
     private var tested=false
     private fun trace(t:Throwable)=buildString {

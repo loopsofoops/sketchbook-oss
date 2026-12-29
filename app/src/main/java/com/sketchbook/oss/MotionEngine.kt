@@ -384,7 +384,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                 h = ts.hsl[0]
                 s = ts.hsl[1]
                 l = ts.hsl[2]
-                if (ts.kernel < 0) custom(ts, bitmap, t) else builtIn(ts, t, clipped)
+                if (ts.kernel < 0) custom(ts, bitmap, t*ts.speed/3.8f) else builtIn(ts, if(ts.kernel==0)t else t*ts.speed/3.8f, clipped)
             }
             batch?.flush()
         } finally {
@@ -438,7 +438,11 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
         out?.let { vm.flushCanvasBatch(it, vm.localStrokePaint, vm.localDstOut) }
     }
 
-    private fun builtIn(ts: TemporalAnimatedStroke, t: Float, clipped: Boolean) {
+    private val pose=MotionPose()
+    private fun builtIn(ts: TemporalAnimatedStroke, baseTime: Float, clipped: Boolean) {
+        val options=ts.motionProfile
+        val target=out
+        val tuned=options!=null && target!=null
         var px = 0f
         var py = 0f
         var pr = 0f
@@ -447,7 +451,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
         for (b in ts.nodes.blocks.indices) {
             val block = ts.nodes.blocks[b]
             val f = block.f
-            val skip = clipped && !block.visible(clip, extra)
+            val skip = !tuned && clipped && !block.visible(clip, extra)
             // Even a skipped block must propagate its last displaced position to the next link.
             if (skip && mode != 1 && mode != 3) continue
             for (k in (if (skip) block.count - 1 else 0) until block.count) {
@@ -457,7 +461,13 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                 val nx = f[j + 2]
                 val ny = f[j + 3]
                 val r = f[j + 4]
-                val a = (f[j + 5] / 255f).coerceIn(.02f, 1f)
+                if(tuned){
+                    pose.place(target!!,ts,f,j,baseTime,options!!)
+                    pigment=pose.pigment
+                }
+                val t=if(tuned)pose.clock else baseTime
+                val strength=f[j+5]*(if(tuned)pose.alpha else 1f)
+                val a = (strength / 255f).coerceIn(.002f, 1f)
                 val i = f[j + 11]
                 val ang = f[j + 9]
                 when (mode) {
@@ -479,15 +489,15 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                             x,
                             y,
                             rad * 2.1f,
-                            ((f[j + 5] * .14f).toInt().coerceIn(3, 75) shl 24) or rgb,
+                            ((strength * .14f).toInt().coerceIn(3, 75) shl 24) or rgb,
                         )
                         disk(
                             x,
                             y,
                             rad * 1.25f,
-                            ((f[j + 5] * .34f).toInt().coerceIn(6, 150) shl 24) or rgb,
+                            ((strength * .34f).toInt().coerceIn(6, 150) shl 24) or rgb,
                         )
-                        disk(x, y, rad * .42f, (f[j + 5].toInt() shl 24) or pigment)
+                        disk(x, y, rad * .42f, (strength.toInt() shl 24) or pigment)
                     }
                     1 -> {
                         val ph = t * 6.5f - i * .45f
@@ -973,6 +983,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                         line(cx-ex,cy-ey,cx+ex,cy+ey,thick*2.0f,col)
                     }
                 }
+                if(tuned)target!!.restore()
                 px = x
                 py = y
                 pr = r

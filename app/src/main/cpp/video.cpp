@@ -1,16 +1,25 @@
+#ifdef WITH_AVC
 #include <codec_api.h>
+#endif
+#ifdef WITH_VP8
 #include <vpx/vpx_encoder.h>
 #include <vpx/vp8cx.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <cstdint>
 #include <memory>
 
 class Writer {
+    bool isWeb=false;
+#ifdef WITH_AVC
     ISVCEncoder* h264=nullptr;
+#endif
+#ifdef WITH_VP8
     vpx_codec_ctx_t vp{};
     vpx_image_t img{};
     bool ready=false;
+#endif
     int w,h,fps;
     std::vector<uint8_t> yuv;
     void convert(const uint8_t* p,int stride) {
@@ -32,15 +41,21 @@ public:
     std::vector<uint8_t> packet;
     bool key=false;
     ~Writer(){
+#ifdef WITH_AVC
         if(h264){h264->Uninitialize();WelsDestroySVCEncoder(h264);}
+#endif
+#ifdef WITH_VP8
         if(ready)vpx_codec_destroy(&vp);
+#endif
     }
     bool open(bool web,int width,int height,int rate){
         w=width;h=height;fps=rate;
         if(w<16||h<16||w>8192||h>8192||((w|h)&1)||w*h>9437184||fps<1||fps>60)return false;
         const int kbps=std::clamp(int(0.00019*w*h*fps),3000,64000);
         yuv.resize(w*h*3/2);
+        isWeb=web;
         if(web){
+#ifdef WITH_VP8
             vpx_codec_enc_cfg_t cfg{};
             if(vpx_codec_enc_config_default(vpx_codec_vp8_cx(),&cfg,0))return false;
             cfg.g_w=w;cfg.g_h=h;cfg.g_timebase={1,fps};cfg.g_threads=4;cfg.g_lag_in_frames=0;
@@ -50,7 +65,11 @@ public:
             ready=true;
             vpx_codec_control(&vp,VP8E_SET_CPUUSED,6);
             return vpx_img_wrap(&img,VPX_IMG_FMT_I420,w,h,1,yuv.data())!=nullptr;
+#else
+            return false;
+#endif
         }
+#ifdef WITH_AVC
         if(WelsCreateSVCEncoder(&h264)!=0||!h264)return false;
         SEncParamExt par{};
         if(h264->GetDefaultParams(&par))return false;
@@ -58,16 +77,24 @@ public:
         par.fMaxFrameRate=fps;par.iTargetBitrate=kbps*1000;par.iRCMode=RC_BITRATE_MODE;
         par.iTemporalLayerNum=1;par.iSpatialLayerNum=1;par.bEnableFrameSkip=false;
         par.bEnableDenoise=false;par.bEnableFrameCroppingFlag=true;par.uiIntraPeriod=fps;
+        // A single MP4 avcC record applies to every keyframe. Incrementing IDs
+        // would reference a PPS that is no longer present after the first GOP.
+        par.eSpsPpsIdStrategy=CONSTANT_ID;
+
         par.iMultipleThreadIdc=1;par.iComplexityMode=LOW_COMPLEXITY;
         auto &l=par.sSpatialLayers[0];l.iVideoWidth=w;l.iVideoHeight=h;l.fFrameRate=fps;
-        l.iSpatialBitrate=par.iTargetBitrate;l.uiProfileIdc=PRO_BASELINE;
+        l.iSpatialBitrate=par.iTargetBitrate;l.uiProfileIdc=PRO_BASELINE;l.sSliceArgument.uiSliceMode=SM_SINGLE_SLICE;
         return h264->InitializeExt(&par)==0;
+#else
+        return false;
+#endif
     }
     bool frame(const uint8_t* rgba,int stride,int width,int height,int n){
         if(width!=w||height!=h||stride<w*4||!rgba||n<0)return false;
         packet.clear();key=false;
         convert(rgba,stride);
-        if(h264){
+        if(!isWeb){
+#ifdef WITH_AVC
             SSourcePicture in{};in.iColorFormat=videoFormatI420;in.iPicWidth=w;in.iPicHeight=h;
             in.iStride[0]=w;in.iStride[1]=in.iStride[2]=w/2;
             in.pData[0]=yuv.data();in.pData[1]=in.pData[0]+w*h;in.pData[2]=in.pData[1]+w*h/4;
@@ -80,7 +107,9 @@ public:
                 for(int j=0;j<l.iNalCount;++j)size+=l.pNalLengthInByte[j];
                 packet.insert(packet.end(),l.pBsBuf,l.pBsBuf+size);
             }
+#endif
         }else{
+#ifdef WITH_VP8
             if(vpx_codec_encode(&vp,&img,n,1,0,VPX_DL_REALTIME))return false;
             vpx_codec_iter_t it=nullptr;
             while(auto* p=vpx_codec_get_cx_data(&vp,&it))if(p->kind==VPX_CODEC_CX_FRAME_PKT){
@@ -88,6 +117,7 @@ public:
                 packet.insert(packet.end(),q,q+p->data.frame.sz);
                 key=(p->data.frame.flags&VPX_FRAME_IS_KEY)!=0;
             }
+#endif
         }
         return !packet.empty();
     }

@@ -68,7 +68,7 @@ internal object LayerEdits {
             Layers.compose(c,imported,data.clock,BrushShaderVM())
         }else c.drawBitmap(b,0f,0f,Paint(Paint.FILTER_BITMAP_FLAG))
         doc.pushUndoSnapshot()
-        doc.book.layers.add(ArtLayer(name.ifBlank{"Image"}.take(96),passes=mutableListOf(Pass(target))))
+        doc.book.layers.add(ArtLayer(name.ifBlank{"Image"}.take(96),kind="Image",passes=mutableListOf(Pass(target))))
         doc.select(doc.book.layers.lastIndex);doc.isDirty=true
         return true
     }

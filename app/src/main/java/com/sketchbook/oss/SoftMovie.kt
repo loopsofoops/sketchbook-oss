@@ -26,7 +26,7 @@ internal object SoftMovie {
         error("Invalid AVC sample")
     }
     fun encode(file:File,web:Boolean,w:Int,h:Int,count:Int,progress:(Float,String)->Unit,paint:(Bitmap,Int)->Unit){
-        check(InkCore.available){"ARM64 video engine unavailable"}
+        check(InkCore.available){"Native video engine unavailable"}
         val id=start(web,w,h,60)
         check(id!=0L){"Unsupported software video size $w × $h"}
         var mux:MediaMuxer?=null
@@ -50,8 +50,10 @@ internal object SoftMovie {
                     track=m.addTrack(format)
                     m.start()
                 }
-                info.set(at,p.size-at,i*1000000L/60,if(p[0].toInt()==1)MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                m.writeSampleData(track,ByteBuffer.wrap(p),info)
+                info.set(0,p.size-at,i*1000000L/60,if(p[0].toInt()==1)MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                val sample=ByteBuffer.allocateDirect(p.size-at)
+                sample.put(p,at,p.size-at);sample.flip()
+                m.writeSampleData(track,sample,info)
                 if(i%4==0 || i+1==count)progress((i+1f)/count,"$name • $w × $h • ${i+1}/$count")
             }
             m.stop()

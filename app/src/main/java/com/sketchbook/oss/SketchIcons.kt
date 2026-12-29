@@ -75,7 +75,7 @@ object SketchIcons {
             for (col in 0..2) {
                 val x = startX + col * (cell + gap)
                 val y = startY + r * (cell + gap)
-                c.drawRoundRect(x,y,x+cell,y+cell,cell*.22f,cell*.22f,strokePaint)
+                c.drawRect(x,y,x+cell,y+cell,strokePaint)
             }
         }
     }

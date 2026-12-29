@@ -96,7 +96,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
             recorder=FrameRecorder(window).also { it.start() }
 
         }.onFailure { RunLog.error("metrics",it) }
-        runCatching { RunLog.launchChecks(this) }.onFailure { RunLog.error("selftest_setup",it) }
+        workspaceView.session.restore()
         // Ask for the fastest refresh mode at the current resolution, up to the T4x panel rate.
         // Android still controls power, thermal limits and the actual refresh rate.
         if (Build.VERSION.SDK_INT >= 30) runCatching {
@@ -115,7 +115,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
 
     private var recorder:FrameRecorder?=null
     override fun onResume(){super.onResume();RunLog.visibility(true)}
-    override fun onPause(){recorder?.snapshot();RunLog.visibility(false);super.onPause()}
+    override fun onPause(){workspaceView.pauseStudio();recorder?.snapshot();RunLog.visibility(false);super.onPause()}
     override fun onDestroy(){recorder?.stop();super.onDestroy()}
     override fun onTrimMemory(level:Int) {
         super.onTrimMemory(level)
@@ -191,6 +191,8 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
     private fun showPicker(request:Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                (if(request==REQ_IMPORT_IMAGE)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0))
             type = "*/*"
         }
         try {
@@ -213,6 +215,10 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
         if ((requestCode == REQ_IMPORT_IMAGE || requestCode==REQ_IMPORT_LAYER) && resultCode == Activity.RESULT_OK) {
             val uri: Uri = data?.data ?: return
             val view=workspaceView
+            if(requestCode==REQ_IMPORT_IMAGE){
+                val grants=data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                runCatching{contentResolver.takePersistableUriPermission(uri,grants)}
+            }
             if(view.isSavingInProgress)return
             view.savingModalTitle="Importing…";view.savingModalSubtitle="Checking image"
             view.savingProgressFraction=-1f;view.isSavingInProgress=true;view.invalidate()
@@ -231,7 +237,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
                     if(isFinishing || isDestroyed)result.getOrNull()?.second?.bitmap?.recycle()
                     else result.onSuccess{(name,data)->
                         if(requestCode==REQ_IMPORT_LAYER)view.studio.insertImage(data,name)
-                        else view.installImported(data,name)
+                        else view.installImported(data,name,if(data.status.contains("TIFF"))uri.toString() else null)
                     }
                         .onFailure{view.showBanner(if(it is OutOfMemoryError)"Insufficient memory to import" else "Invalid or unsupported image • see Preferences")}
                 }
@@ -278,6 +284,7 @@ class MainActivity : AppCompatActivity(), SketchWorkspaceView.HostCallbacks {
             workspaceView.invalidate()
             return
         }
+        if(workspaceView.desk.back())return
         if(workspaceView.studio.open){workspaceView.studio.toggle();return}
         super.onBackPressed()
     }

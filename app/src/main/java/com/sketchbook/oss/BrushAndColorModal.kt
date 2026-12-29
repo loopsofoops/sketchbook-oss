@@ -45,7 +45,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     }
     private fun changePaper(){
         if(!paperTouched){hostView.project.pushUndoSnapshot();paperTouched=true}
-        hostView.project.isDirty=true
+        hostView.project.isDirty=true;hostView.session.changed()
     }
     internal fun syncPaper(){
         if(!editingPaper)return
@@ -59,7 +59,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     private fun sampleMotion(c:Canvas,box:RectF,brush:SketchBrushItem,color:Int,icon:Boolean){
         val time=if(icon) .32f else (System.nanoTime()%3600000000000L)*1e-9f
         val s=TemporalAnimatedStroke(color,brush.modParams["speed"]?.toFloatOrNull()?:3.8f,
-            box.height()*.095f,2,0f,brush.modParams["code"]?:"")
+            brush.modParams["wave"]?.toFloatOrNull()?.times(box.width()/1080f)?:box.height()*.095f,2,0f,brush.modParams["code"]?:"",motionProfile=MotionControls.profile(brush))
         val count=if(icon)if(s.kernel==1 || s.kernel==3)10 else 1 else (1200f/brush.spacing.coerceAtLeast(10f)).toInt().coerceIn(6,96)
         val size=if(icon)box.width()*.305f else min(box.height()*.25f,brush.size*box.width()/2100f)
         for(i in 0 until count){
@@ -105,7 +105,11 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
     val outerCardRect = RectF()
     private val libraryScrollBounds = RectF()
+    private var pendingDial:String?=null
+    private var advancedHeader=0f
     private val advancedScrollBounds = RectF()
+    private val controls=linkedMapOf<String,Dial>()
+    private var advancedLimit=0f
     private val sliderRects = mutableMapOf<String, RectF>()
 
     private var wheelCx = 540f
@@ -167,7 +171,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     fun draw(canvas: Canvas, viewW: Float, viewH: Float, isColorMode: Boolean) {
         syncModInjectedBrushes(hostView.modEngine.getInjectedModBrushes())
         hits.clear()
-        sliderRects.clear()
+        sliderRects.clear();controls.clear()
 
         val sx = viewW / 1080f
         val sy = viewH / 2408f
@@ -478,10 +482,10 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                         val isSelectedBrush = (sIdx == selectedSetIndex && bIdx == selectedBrushIndex)
                         if (isSelectedBrush) {
                             fillPaint.color = Color.WHITE
-                            canvas.drawRoundRect(cellRect, 12f * sx, 12f * sx, fillPaint)
+                            canvas.drawRect(cellRect, fillPaint)
                             strokePaint.color = Color.rgb(42, 130, 215)
                             strokePaint.strokeWidth = 4.2f * sx
-                            canvas.drawRoundRect(cellRect, 12f * sx, 12f * sx, strokePaint)
+                            canvas.drawRect(cellRect, strokePaint)
                         }
 
                         val iconBox = RectF(
@@ -631,12 +635,13 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         textPaint.color = Color.WHITE
         textPaint.textSize = 38f * sx
         textPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText("Brush Types:", left + 40f * sx, top + 90f * sy, textPaint)
+        canvas.drawText(if(brush.modMode=="")"Brush type" else "Engine", left + 40f * sx, top + 90f * sy, textPaint)
 
         textPaint.textAlign = Paint.Align.RIGHT
-        canvas.drawText(brush.brushType.title, right - 102f * sx, top + 90f * sy, textPaint)
+        canvas.drawText(when(brush.modMode){"time_animated","vm_anim"->"Motion";"procedural_web"->"Web";"custom_harmonic_nib"->"Harmonic";""->brush.brushType.title;else->"Script"}, right - 102f * sx, top + 90f * sy, textPaint)
 
         // '>' or 'v' chevron
+        if(brush.modMode.isEmpty()){
         val chevX = right - 54f * sx
         val chevY = top + 76f * sy
         strokePaint.color = Color.WHITE
@@ -648,7 +653,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             canvas.drawLine(chevX - 8f * sx, chevY - 18f * sy, chevX + 12f * sx, chevY, strokePaint)
             canvas.drawLine(chevX - 8f * sx, chevY + 18f * sy, chevX + 12f * sx, chevY, strokePaint)
         }
-        hits.add(ModalHit("TOGGLE_BRUSH_TYPES_DROPDOWN", RectF(left, top, right, typeRowBot)))
+        hits.add(ModalHit("TOGGLE_BRUSH_TYPES_DROPDOWN", RectF(left, top, right, typeRowBot)))}
 
         // 2. "BASIC | ADVANCED" Sub-Tabs Bar (y = typeRowBot .. typeRowBot + 128)
         val subTabH = 128f * sy
@@ -714,6 +719,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
         // If Brush Types Dropdown is open, render it overlaying the settings area (matching 121144.jpg)
         if (subOverlay == BrushSubOverlay.BRUSH_TYPES_DROPDOWN) {
+            sliderRects.clear();hits.removeAll{it.id.startsWith("NUMBER_")}
             drawBrushTypesDropdownOverlay(canvas, left + 22f * sx, subTabBot - 18f * sy, right - 22f * sx, bottom, sx, sy, brush)
         }
     }
@@ -729,8 +735,12 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         brush: SketchBrushItem
     ) {
         advancedScrollBounds.set(left, top, right, bottom)
-        val sections = listOf("Pressure", "Stamp", "Nib", "Randomness")
-        val rowH = 128f * sy
+        val panels=brush.controls()
+        val sections=panels.keys.toList()
+        advancedLimit=max(0f,sections.size*110f*sy+((panels.values.elementAtOrNull(expandedAdvancedSection)?.size?:0)*155f+24f)*sy-(bottom-top))
+        advancedScrollY=advancedScrollY.coerceIn(0f,advancedLimit)
+        val rowH = 110f * sy
+        advancedHeader=rowH
 
         canvas.save()
         canvas.clipRect(advancedScrollBounds)
@@ -770,26 +780,10 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
             if (expandedAdvancedSection == idx) {
                 curY += 18f * sy
-                when (idx) {
-                    0 -> { // Pressure
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_PRESS_SIZE_HEAVY", "Size Heavy Pressure", "${brush.sizeHeavyPressure.roundToInt()}%", brush.sizeHeavyPressure / 100f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_PRESS_SIZE_LIGHT", "Size Light Pressure", "${brush.sizeLightPressure.roundToInt()}%", brush.sizeLightPressure / 100f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_PRESS_OPAC_LIGHT", "Min Opacity Pressure", "${brush.opacityLightPressure.roundToInt()}%", brush.opacityLightPressure / 100f)
-                    }
-                    1 -> { // Stamp
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_STAMP_SPACING", "Spacing", "${brush.spacing.roundToInt()}%", (brush.spacing - 2f) / 98f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_STAMP_ROUND", "Roundness", "${brush.roundness.roundToInt()}%", (brush.roundness - 10f) / 90f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_STAMP_ROT", "Rotation", "${brush.rotation.roundToInt()}°", (brush.rotation + 180f) / 360f)
-                    }
-                    2 -> { // Nib
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_NIB_HARDNESS", "Hardness", "${brush.hardness.roundToInt()}%", brush.hardness / 100f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_NIB_GRAIN", "Texture Grain", "${brush.grainStrength.roundToInt()}%", brush.grainStrength / 100f)
-                    }
-                    3 -> { // Randomness
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_RAND_SIZE", "Size Jitter", "${brush.sizeJitter.roundToInt()}%", brush.sizeJitter / 100f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_RAND_OPAC", "Opacity Jitter", "${brush.opacityJitter.roundToInt()}%", brush.opacityJitter / 100f)
-                        curY = drawDarkSettingsSlider(canvas, left, right, curY, sx, sy, "ADV_RAND_SCATTER", "Scatter", "${brush.scatterJitter.roundToInt()}%", brush.scatterJitter / 100f)
-                    }
+                for((j,dial) in panels.getValue(title).withIndex()){
+                    val key="DIAL$j"
+                    controls[key]=dial
+                    curY=drawDarkSettingsSlider(canvas,left,right,curY,sx,sy,key,dial.label,dial.text,dial.fraction)
                 }
             }
         }
@@ -819,7 +813,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
         val trackLeft = left + 40f * sx
         val trackRight = right - 40f * sx
-        val trackY = top + 124f * sy
+        val trackY = top + (if(id.startsWith("DIAL"))103f else 124f) * sy
         val thumbX = trackLeft + (trackRight - trackLeft) * f
 
         // Unfilled right track (#A8A8A8)
@@ -833,13 +827,17 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         canvas.drawLine(trackLeft, trackY, thumbX, trackY, strokePaint)
 
         // White circular thumb knob
-        val knobR = 26f * sx
+        val knobR = 21f * sx
         fillPaint.color = Color.WHITE
         canvas.drawCircle(thumbX, trackY, knobR, fillPaint)
 
         val hitRect = RectF(trackLeft - 30f * sx, trackY - 48f * sy, trackRight + 30f * sx, trackY + 48f * sy)
-        sliderRects[id] = hitRect
-        return top + 195f * sy
+        if(!id.startsWith("DIAL") || hitRect.intersect(advancedScrollBounds)){
+            sliderRects[id]=hitRect
+        }
+        val valueBox=RectF(right-220*sx,top,right,top+72*sy)
+        if(!id.startsWith("DIAL") || valueBox.intersect(advancedScrollBounds))hits.add(ModalHit("NUMBER_$id",valueBox))
+        return top + (if(id.startsWith("DIAL"))155f else 195f) * sy
     }
 
     private fun drawBrushTypesDropdownOverlay(
@@ -858,7 +856,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val dropRect = RectF(left, top, right, boxBot)
 
         fillPaint.color = Color.rgb(39, 39, 39)
-        canvas.drawRoundRect(dropRect, 14f * sx, 14f * sx, fillPaint)
+        canvas.drawRect(dropRect, fillPaint)
 
         for ((i, t) in types.withIndex()) {
             val ry = top + 12f * sy + i * rowH
@@ -912,7 +910,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 val left=x+24*sx+cell*i
                 val r=RectF(left,top+32*sy,left+cell-8*sx,top+142*sy)
                 fillPaint.color=if(value==v)0xff1479d8.toInt() else 0xff4a4a4a.toInt()
-                c.drawRoundRect(r,12*sx,12*sx,fillPaint)
+                c.drawRect(r,fillPaint)
                 c.drawText(value.toString(),r.centerX(),r.centerY()+12*sy,text)
                 hits.add(ModalHit(id,r,value))
             }
@@ -966,9 +964,9 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val halfSwW = swatchBox.width() * 0.5f
         // Left half: Previous Color; Right half: Current Color
         fillPaint.color = colorState.previousColor
-        canvas.drawRoundRect(RectF(swatchBox.left, swatchBox.top, swatchBox.left + halfSwW + 6f * sx, swatchBox.bottom), 8f * sx, 8f * sx, fillPaint)
+        canvas.drawRect(RectF(swatchBox.left, swatchBox.top, swatchBox.left + halfSwW + 6f * sx, swatchBox.bottom), fillPaint)
         fillPaint.color = colorState.currentColor
-        canvas.drawRoundRect(RectF(swatchBox.left + halfSwW, swatchBox.top, swatchBox.right, swatchBox.bottom), 8f * sx, 8f * sx, fillPaint)
+        canvas.drawRect(RectF(swatchBox.left + halfSwW, swatchBox.top, swatchBox.right, swatchBox.bottom), fillPaint)
         hits.add(ModalHit("REVERT_PREV_COLOR", RectF(swatchBox.left, swatchBox.top, swatchBox.left + halfSwW, swatchBox.bottom)))
 
         // Complementary Label & 6-Chip Strip
@@ -1180,7 +1178,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val trackRect = RectF(trackLeft, yCenter - trackH * 0.5f, trackRight, yCenter + trackH * 0.5f)
 
         fillPaint.shader = LinearGradient(trackLeft, yCenter, trackRight, yCenter, stops, null, Shader.TileMode.CLAMP)
-        canvas.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, fillPaint)
+        canvas.drawRect(trackRect, fillPaint)
         fillPaint.shader = null
 
         val knobX = trackLeft + (trackRight - trackLeft) * f
@@ -1219,7 +1217,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val trackRect = RectF(trackLeft, yCenter - trackH * 0.5f, trackRight, yCenter + trackH * 0.5f)
 
         fillPaint.shader = LinearGradient(trackLeft, yCenter, trackRight, yCenter, gradStart, gradEnd, Shader.TileMode.CLAMP)
-        canvas.drawRoundRect(trackRect, trackH * 0.5f, trackH * 0.5f, fillPaint)
+        canvas.drawRect(trackRect, fillPaint)
         fillPaint.shader = null
 
         val knobX = trackLeft + (trackRight - trackLeft) * f
@@ -1345,9 +1343,15 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 isScrollingLibrary = false
                 isScrollingAdvanced = false
 
-                // Check sliders first
+                pendingDial=null
+                // Wait for a direction before editing a value in the scrolling panel.
                 for ((id, rect) in sliderRects) {
                     if (rect.contains(x, y)) {
+                        if(id.startsWith("DIAL")){
+                            if(hits.any{it.id=="NUMBER_$id" && it.rect.contains(x,y)})return true
+                            pendingDial=id;return true
+                        }
+                        if(isColorMode)colorState.previousColor=colorState.currentColor
                         draggingSliderId = id
                         updateSliderValue(id, x)
                         hostView.invalidate()
@@ -1359,6 +1363,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 if (isColorMode && colorState.topTabIndex == 0) {
                     val dist = hypot(x - wheelCx, y - wheelCy)
                     if (dist in (wheelInnerR - 18f * sx)..(wheelOuterR + 24f * sx)) {
+                        colorState.previousColor=colorState.currentColor
                         isDraggingHueRing = true
                         updateHueFromTouch(x, y)
                         hostView.invalidate()
@@ -1366,6 +1371,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                     }
                     val manhattan = abs(x - wheelCx) + abs(y - wheelCy)
                     if (manhattan <= diamondHalfDiag + 16f * sx) {
+                        colorState.previousColor=colorState.currentColor
                         isDraggingSlDiamond = true
                         updateSlFromDiamondTouch(x, y)
                         hostView.invalidate()
@@ -1379,6 +1385,18 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 val dy = y - lastY
                 lastY = y
 
+                pendingDial?.let{key->
+                    val horizontal=abs(x-downX)
+                    val vertical=abs(y-downY)
+                    if(max(horizontal,vertical)<14f*sx)return true
+                    pendingDial=null
+                    if(horizontal>vertical)draggingSliderId=key
+                    else isScrollingAdvanced=true
+                }
+                if(isScrollingAdvanced){
+                    advancedScrollY=(advancedScrollY-dy).coerceIn(0f,advancedLimit)
+                    hostView.invalidate();return true
+                }
                 if (draggingSliderId != null) {
                     updateSliderValue(draggingSliderId!!, x)
                     hostView.invalidate()
@@ -1408,7 +1426,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                             advancedScrollBounds.contains(downX, downY)
                         ) {
                             isScrollingAdvanced = true
-                            advancedScrollY = (advancedScrollY - dy).coerceIn(0f, 800f * sx)
+                            advancedScrollY = (advancedScrollY - dy).coerceIn(0f, advancedLimit)
                             hostView.invalidate()
                             return true
                         }
@@ -1418,6 +1436,9 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             }
 
             android.view.MotionEvent.ACTION_UP -> {
+                pendingDial?.let{key->
+                    pendingDial=null;updateSliderValue(key,x);hostView.invalidate();return true
+                }
                 val wasDragging = (draggingSliderId != null || isDraggingHueRing || isDraggingSlDiamond || isScrollingLibrary || isScrollingAdvanced)
                 draggingSliderId = null
                 isDraggingHueRing = false
@@ -1448,6 +1469,18 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val brush = selectedBrush()
         val set = selectedSet()
 
+        if(hit.id.startsWith("NUMBER_")){
+            val id=hit.id.removePrefix("NUMBER_")
+            val dial=controls[id]?:when(id){
+                "SLIDER_BASIC_SIZE"->Dial("Size",brush.size,1f,300f," px"){brush.size=it}
+                else->Dial("Opacity",brush.opacity,1f,100f){brush.opacity=it}
+            }
+            hostView.showSimpleInputModal(dial.label,dial.value.toString()){text->
+                text.trim().toFloatOrNull()?.takeIf{it.isFinite()}?.let{dial.set(it.coerceIn(dial.low,dial.high))}
+                hostView.invalidate()
+            }
+            return
+        }
         when (hit.id) {
             "BOTTOM_CIRCLE_COLOR" -> {
                 subOverlay = BrushSubOverlay.NONE
@@ -1473,6 +1506,8 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 subOverlay = BrushSubOverlay.NONE
             }
             "SELECT_BRUSH_CELL" -> {
+                if(brushSets.getOrNull(hit.arg1)?.brushes?.getOrNull(hit.arg2)?.id!=brush.id)hostView.desk.remember(brush.id)
+                advancedScrollY=0f;expandedAdvancedSection=-1
                 selectedSetIndex = hit.arg1.coerceIn(0, brushSets.lastIndex)
                 selectedBrushIndex = hit.arg2.coerceIn(0, brushSets[selectedSetIndex].brushes.lastIndex)
             }
@@ -1596,6 +1631,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             }
             "TOGGLE_ADV_SECTION" -> {
                 expandedAdvancedSection = if (expandedAdvancedSection == hit.arg1) -1 else hit.arg1
+                advancedScrollY=if(expandedAdvancedSection<0)0f else advancedHeader*hit.arg1
             }
             "BTN_RESET_BRUSH" -> {
                 brush.resetToDefault()
@@ -1670,23 +1706,14 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
     private fun updateSliderValue(id: String, touchX: Float) {
         val rect = sliderRects[id] ?: return
-        val f = ((touchX - rect.left) / rect.width()).coerceIn(0f, 1f)
+        val inset=30f*hostView.width/1080f
+        val f=((touchX-rect.left-inset)/max(1f,rect.width()-2*inset)).coerceIn(0f,1f)
+        controls[id]?.let{it.set(it.low+(it.high-it.low)*f);return}
         val b = selectedBrush()
 
         when (id) {
             "SLIDER_BASIC_SIZE" -> b.size = 1f + f * 299f
             "SLIDER_BASIC_OPACITY" -> b.opacity = 1f + f * 99f
-            "ADV_PRESS_SIZE_HEAVY" -> b.sizeHeavyPressure = f * 100f
-            "ADV_PRESS_SIZE_LIGHT" -> b.sizeLightPressure = f * 100f
-            "ADV_PRESS_OPAC_LIGHT" -> b.opacityLightPressure = f * 100f
-            "ADV_STAMP_SPACING" -> b.spacing = 2f + f * 98f
-            "ADV_STAMP_ROUND" -> b.roundness = 10f + f * 90f
-            "ADV_STAMP_ROT" -> b.rotation = -180f + f * 360f
-            "ADV_NIB_HARDNESS" -> b.hardness = f * 100f
-            "ADV_NIB_GRAIN" -> b.grainStrength = f * 100f
-            "ADV_RAND_SIZE" -> b.sizeJitter = f * 100f
-            "ADV_RAND_OPAC" -> b.opacityJitter = f * 100f
-            "ADV_RAND_SCATTER" -> b.scatterJitter = f * 100f
             "COLOR_H" -> {
                 colorState.hue = f * 360f
                 colorState.syncColorFromHsl()
@@ -1858,7 +1885,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         strokePaint.strokeWidth = size * 0.09f
         val w = size * 1.05f
         val h = size * 0.46f
-        c.drawRoundRect(RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f), size * 0.08f, size * 0.08f, strokePaint)
+        c.drawRect(RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f), strokePaint)
         val p = size * 0.14f
         c.drawLine(cx - p, cy, cx + p, cy, strokePaint)
         c.drawLine(cx, cy - p, cx, cy + p, strokePaint)
@@ -1978,12 +2005,12 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val cylLeft = cx - cylW * 0.5f
         val cylRight = cx + cylW * 0.5f
         fillPaint.color = Color.WHITE
-        c.drawRoundRect(RectF(cylLeft, cy - r * 0.26f, cylRight, cy + r * 1.05f), r * 0.16f, r * 0.16f, fillPaint)
+        c.drawRect(RectF(cylLeft, cy - r * 0.26f, cylRight, cy + r * 1.05f), fillPaint)
         fillPaint.color = Color.rgb(32, 32, 32)
         c.drawRect(cylLeft, cy - r * 0.02f, cylRight, cy + r * 0.18f, fillPaint)
         strokePaint.color = Color.rgb(32, 32, 32)
         strokePaint.strokeWidth = 2.5f
-        c.drawRoundRect(RectF(cylLeft, cy - r * 0.26f, cylRight, cy + r * 1.05f), r * 0.16f, r * 0.16f, strokePaint)
+        c.drawRect(RectF(cylLeft, cy - r * 0.26f, cylRight, cy + r * 1.05f), strokePaint)
         c.restore()
 
         if (active) {
@@ -2054,7 +2081,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{
                     shader=LinearGradient(0f,0f,155f,172f,0xff303853.toInt(),0xff101424.toInt(),Shader.TileMode.CLAMP)
                 }
-                cv.drawRoundRect(0f,0f,172f,172f,30f,30f,paint)
+                cv.drawRect(0f,0f,172f,172f,paint)
                 sampleMotion(cv,RectF(0f,0f,172f,172f),brush,Color.HSVToColor(floatArrayOf((174+id*137)%360f,.54f,1f)),true)
                 bmp
             }
@@ -2073,7 +2100,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         // Dark studio badge backing so glowing/mechanical icons pop with crisp contrast
         fillPaint.shader = null
         fillPaint.color = Color.rgb(26, 29, 38)
-        c.drawRoundRect(box, 10f * sx, 10f * sx, fillPaint)
+        c.drawRect(box, fillPaint)
 
         val kind = if (iconKind.isNotEmpty()) iconKind else brush.id
         when {
@@ -2239,7 +2266,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                 fillPaint.color = Color.rgb(235, 235, 235)
                 val isRound = (style == BrushIconStyle.SOFT_ERASER)
                 if (isRound) {
-                    c.drawRoundRect(RectF(cx - w * 0.36f, top + h * 0.25f, cx + w * 0.36f, top + h * 0.65f), 14f * sx, 14f * sx, fillPaint)
+                    c.drawRect(RectF(cx - w * 0.36f, top + h * 0.25f, cx + w * 0.36f, top + h * 0.65f), fillPaint)
                 } else {
                     c.drawRect(cx - w * 0.36f, top + h * 0.25f, cx + w * 0.36f, top + h * 0.55f, fillPaint)
                 }
@@ -2346,7 +2373,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
             BrushIconStyle.PASTEL_BLOCK, BrushIconStyle.CHARCOAL_STICK -> {
                 fillPaint.color = Color.rgb(38, 38, 38)
-                c.drawRoundRect(RectF(cx - w * 0.22f, top + h * 0.24f, cx + w * 0.22f, bot - h * 0.08f), 6f * sx, 6f * sx, fillPaint)
+                c.drawRect(RectF(cx - w * 0.22f, top + h * 0.24f, cx + w * 0.22f, bot - h * 0.08f), fillPaint)
                 fillPaint.color = Color.rgb(205, 182, 120)
                 c.drawRect(cx - w * 0.22f, bot - h * 0.22f, cx + w * 0.22f, bot - h * 0.14f, fillPaint)
             }

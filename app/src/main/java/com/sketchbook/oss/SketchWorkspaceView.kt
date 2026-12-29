@@ -66,6 +66,25 @@ class SketchWorkspaceView(
     val hwScreenSize: Pair<Int, Int> = SketchProjectState.getHardwareScreenResolution(context)
     var project = SketchProjectState(width = hwScreenSize.first, height = hwScreenSize.second)
     internal val studio=StudioPanels(this)
+    internal val session=Session(this)
+    internal val desk by lazy{DrawingDesk(this)}
+    internal fun pauseStudio(){
+        desk.saveBrushes()
+        session.checkpoint(true)
+    }
+    internal fun mirrorView(){
+        userTransformMatrix.postScale(-1f,1f,width*.5f,height*.5f)
+        invalidate()
+    }
+    internal fun mapPoint(x:Float,y:Float)=screenToCanvasPoint(x,y)
+    internal fun pixelsPerUnit()=viewMatrix.mapRadius(1f).coerceAtLeast(.001f)
+    internal fun stepHistory(redo:Boolean){
+        stopAgents()
+        if(if(redo)project.redo() else project.undo()){
+            desk.cancelTransform();studio.invalidateThumbs();session.changed()
+        }
+        invalidate()
+    }
     internal fun stopAgents(){liveAgents.clear()}
     internal fun now()=(System.nanoTime()-animStartNano)/1e9f
     val customPresets = ProjectStorageManager.loadCustomPresets(context)
@@ -200,6 +219,7 @@ class SketchWorkspaceView(
             strokePaint.xfermode = null
         }
         while(liveAgents.size > keep) liveAgents.removeAt(liveAgents.lastIndex)
+        if(keep==0)session.changed()
     }
 
     private val procHistoryPts = mutableListOf<PointF>()
@@ -260,6 +280,7 @@ class SketchWorkspaceView(
         customHeightInput = last.second
         lockedAspectRatio = customWidthInput.toDouble() / max(1, customHeightInput).toDouble()
         project.ensureCanvasBitmap()
+        desk.loadBrushes()
     }
 
     fun resetCanvasTransform() {
@@ -295,6 +316,7 @@ class SketchWorkspaceView(
             }
             InlineEditField.PROJECT_NAME_BOX -> {
                 project.name = newText
+                session.changed()
                 project.isDirty = true
             }
             InlineEditField.ANIM_DURATION_BOX -> {
@@ -345,7 +367,7 @@ class SketchWorkspaceView(
         if (w <= 0f || h <= 0f) return
 
         val sx = w / 1080f
-        val topBarH = 131f * sx
+        val topBarH = if(desk.zen && popupState==TopPopupState.NONE)0f else 131f * sx
         val sideFrame = 0f
         val timeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
         val pal = modEngine.resolveUiPalette()
@@ -355,7 +377,7 @@ class SketchWorkspaceView(
 
         // 2. Compute Base Fitted Canvas Rect & Apply Pivot-Locked User Transform Matrix
         val availW = w
-        val availH = h - topBarH
+        val availH = (h - 131f*sx).coerceAtLeast(1f)
         val bmp = project.ensureCanvasBitmap()
         val projW = max(1, project.width).toFloat()
         val projH = max(1, project.height).toFloat()
@@ -363,7 +385,7 @@ class SketchWorkspaceView(
         val baseDrawW = projW * fitScale
         val baseDrawH = projH * fitScale
         val baseLeft = (availW - baseDrawW) / 2f
-        val baseTop = topBarH + (availH - baseDrawH) / 2f
+        val baseTop = 131f*sx + (availH - baseDrawH) / 2f
 
         if (!isTransformInitialized) {
             userTransformMatrix.reset()
@@ -395,9 +417,10 @@ class SketchWorkspaceView(
                 draw={pixel->viewportRaster.draw(canvas,pixel,bitmapPaint,viewMatrix,inverseViewMatrix,width,height)})
         }finally{android.os.Trace.endSection();motionTime=System.nanoTime()-motionBegin}
         studio.guides(canvas,bmpRect,viewMatrix.mapRadius(1f))
+        desk.overArt(canvas)
 
         // Provisional finger input remains separate from undo and is discarded on a pinch.
-        if(isDrawingStroke && !strokeCommittedToBitmap && pendingStrokeSamples.isNotEmpty() && maxPointersInGesture==1){
+        if(studio.tool !in 8..10 && isDrawingStroke && !strokeCommittedToBitmap && pendingStrokeSamples.isNotEmpty() && maxPointersInGesture==1){
             val brush=brushAndColorModal.selectedBrush()
             val color=brushAndColorModal.colorState
             val tmp=previewInk
@@ -419,17 +442,17 @@ class SketchWorkspaceView(
         val dotY = h - 136f * sx
         val dotRadius = 15.5f * sx
         modEngine.renderWorkspaceAnimatedEffects(canvas, w, h, topBarH, w / 2f, dotY, dotRadius, timeSec)
-        if (popupState != TopPopupState.BRUSH_MENU && popupState != TopPopupState.COLOR_MENU) {
+        if (!desk.quick && popupState != TopPopupState.BRUSH_MENU && popupState != TopPopupState.COLOR_MENU) {
             SketchIcons.drawBottomCenterDot(canvas, w / 2f, dotY, dotRadius)
         }
 
         // 4. Draw Top Menu Bar (Hidden when full-height Brush/Color Sheet is open, matching 115925.jpg!)
-        drawTopMenuBar(canvas, w, topBarH, sideFrame, pal, timeSec)
+        if(topBarH>0 && !desk.quick)drawTopMenuBar(canvas, w, topBarH, sideFrame, pal, timeSec)
 
         // 5. Draw Active Popup Menu or 1-to-1 Brush / Color Modal
         currentPopupBounds.setEmpty()
         when (popupState) {
-            TopPopupState.NONE -> studio.draw(canvas,sx,timeSec)
+            TopPopupState.NONE -> {if(!desk.quick && !desk.zen)studio.draw(canvas,sx,timeSec);desk.overlay(canvas,sx)}
             TopPopupState.BUTTON1_MAIN -> drawButton1MainMenu(canvas, sideFrame, topBarH, sx, pal)
             TopPopupState.NEW_SKETCH -> drawNewSketchMenu(canvas, sideFrame, topBarH, sx, pal)
             TopPopupState.EDIT_PRESET -> drawEditPresetMenu(canvas, sideFrame, topBarH, sx, pal)
@@ -538,6 +561,10 @@ class SketchWorkspaceView(
     // ==========================================================================
     // TOP BAR (Buttons 1 [Menu], 2 [Undo], 3 [Redo], 5 [Brush], 6 [Color] Active)
     // ==========================================================================
+    internal fun topShortcut(x:Float){
+        val slot=(x/135f).toInt().coerceIn(0,7)
+        handleTap((slot+.5f)*width/8f,65f*width/1080f)
+    }
     private fun drawTopMenuBar(canvas: Canvas, w: Float, topBarH: Float, sideFrame: Float, pal: ModUiPalette, timeSec: Float) {
         bgPaint.style = Paint.Style.FILL
         bgPaint.color = pal.topBarBg
@@ -558,6 +585,10 @@ class SketchWorkspaceView(
             canvas.drawRect(sideFrame, 0f, sideFrame + slotW, topBarH, bgPaint)
         }
 
+        if(desk.showingTools) {
+            bgPaint.color=pal.topBarActiveSlot
+            canvas.drawRect(sideFrame+slotW*3f,0f,sideFrame+slotW*4f,topBarH,bgPaint)
+        }
         for (i in 0 until 8) {
             val slotLeft = sideFrame + slotW * i
             val slotRect = RectF(slotLeft, 0f, slotLeft + slotW, topBarH)
@@ -592,7 +623,7 @@ class SketchWorkspaceView(
 
     private fun drawButton1MainMenu(canvas: Canvas, left: Float, top: Float, sx: Float, pal: ModUiPalette) {
         val panelW = 622f * sx
-        val rowH = 132f * sx
+        val rowH = 119f * sx
         val totalRows = 7
         val panelH = rowH * totalRows
         val right = left + panelW
@@ -674,7 +705,14 @@ class SketchWorkspaceView(
                 canvas.drawText("${activeCount}/${modEngine.bundles.size} ON", right - 28f * sx, cy + 10f * sx, subTextPaint)
             }
 
-            if (item.clickable) {
+            if (item.id=="MENU_SAVE"){
+                val split=right-232f*sx
+                canvas.drawLine(split,ry+22*sx,split,ry+rowH-22*sx,borderPaint)
+                textPaint.color=pal.accentColor;textPaint.textSize=34f*sx
+                canvas.drawText("Save Copy",split+26*sx,cy+12*sx,textPaint)
+                hitZones.add(HitZone(item.id,RectF(left,ry,split,ry+rowH)))
+                hitZones.add(HitZone("ACTION_SAVE_COPY",RectF(split,ry,right,ry+rowH)))
+            }else if (item.clickable) {
                 hitZones.add(HitZone(item.id, RectF(left, ry, right, ry + rowH)))
             }
         }
@@ -1257,11 +1295,11 @@ class SketchWorkspaceView(
         textPaint.textSize = 35f * sx
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.isFakeBoldText = false
-        canvas.drawText(ellipsize("Save current sketch (PNG + TIFF)", textPaint, maxRowTextW), left + 132f * sx, r1Top + 52f * sx, textPaint)
+        canvas.drawText(ellipsize(if(project.destination==null)"Save layered TIFF" else "Update original TIFF", textPaint, maxRowTextW), left + 132f * sx, r1Top + 52f * sx, textPaint)
         subTextPaint.color = pal.textSecondary
         subTextPaint.textSize = 22f * sx
         subTextPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText(ellipsize("Pictures/SketchBookOSS (.png) + Download/SketchBookOSS (.tif)", subTextPaint, maxRowTextW), left + 132f * sx, r1Top + 92f * sx, subTextPaint)
+        canvas.drawText(ellipsize(if(project.destination==null)"Downloads / SketchBookOSS" else "Overwrites the opened document", subTextPaint, maxRowTextW), left + 132f * sx, r1Top + 92f * sx, subTextPaint)
         hitZones.add(HitZone("ACTION_SAVE_CURRENT", RectF(left, r1Top, right, r1Bot)))
         curY = r1Bot
 
@@ -1303,7 +1341,7 @@ class SketchWorkspaceView(
         val durLabel = "${formatDurationClean(animExportDurationSec)}s"
         data class AnimOption(val id: String, val badge: String, val title: String, val subtitle: String)
         val animOptions = listOf(
-            AnimOption("ACTION_SAVE_ANIM_MP4", "MP4", "Save as MP4 ($durLabel • up to 60 fps)", "H.264 / HEVC • Duration: $durLabel • Movies/SketchBookOSS"),
+            AnimOption("ACTION_SAVE_ANIM_MP4", "MP4", "Save as MP4 ($durLabel • up to 60 fps)", "H.264 • Duration: $durLabel • Movies/SketchBookOSS"),
             AnimOption("ACTION_SAVE_ANIM_GIF", "GIF", "Save as Animated GIF ($durLabel • Loop)", "Infinite Loop GIF89a • Duration: $durLabel • Pictures/SketchBookOSS"),
             AnimOption("ACTION_SAVE_ANIM_WEBM", "WEBM", "Save as WebM ($durLabel • up to 60 fps)", "VP9 / VP8 • Duration: $durLabel • Movies/SketchBookOSS")
         )
@@ -1605,7 +1643,17 @@ class SketchWorkspaceView(
     private val previewInk=Paint(1).apply{style=Paint.Style.STROKE;strokeCap=Paint.Cap.ROUND;strokeJoin=Paint.Join.ROUND}
     override fun onTouchEvent(event: MotionEvent): Boolean {
         RunLog.input(event)
-        return try{processTouch(event)}finally{UnifiedBrushRenderer.ink.flush()}
+        if(event.actionMasked==MotionEvent.ACTION_DOWN)session.input(true)
+        return try{processTouch(event)}catch(e:OutOfMemoryError){
+            dropRenderCaches();rejectStroke("Memory low • save your work");true
+        }finally{
+            UnifiedBrushRenderer.ink.flush()
+            if(strokeCommittedToBitmap)desk.clipEvent()
+            if(event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL){
+                if(strokeCommittedToBitmap)desk.finishStroke()
+                session.input(false)
+            }
+        }
     }
     private fun processTouch(event: MotionEvent): Boolean {
         // Block all touch input while the non-closable "Saving sketch..." modal is running!
@@ -1615,8 +1663,11 @@ class SketchWorkspaceView(
         val x = event.x
         val y = event.y
         val sx = width / 1080f
-        val topBarH = 131f * sx
-        if(popupState==TopPopupState.NONE && studio.touch(event,sx))return true
+        val topBarH = if(desk.zen && popupState==TopPopupState.NONE)0f else 131f * sx
+        if(isCanvasEyedropperActive && y<=topBarH && event.actionMasked==MotionEvent.ACTION_DOWN)isCanvasEyedropperActive=false
+        if(popupState==TopPopupState.NONE && desk.touch(event,sx))return true
+        if(popupState==TopPopupState.NONE && !desk.zen && studio.touch(event,sx))return true
+        if(popupState==TopPopupState.NONE && !picking && desk.artTouch(event,topBarH))return true
         maxPointersInGesture = max(maxPointersInGesture, event.pointerCount)
 
         // If Brush or Color Modal is open:
@@ -1650,7 +1701,7 @@ class SketchWorkspaceView(
         }
 
         // On-Canvas Eyedropper Sampling
-        if (isCanvasEyedropperActive && popupState == TopPopupState.NONE && y > topBarH) {
+        if (isCanvasEyedropperActive && popupState == TopPopupState.NONE && (y > topBarH || event.actionMasked!=MotionEvent.ACTION_DOWN)) {
             if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
                 val cPt = screenToCanvasPoint(x, y)
                 val bmp = project.ensureCanvasBitmap()
@@ -1662,15 +1713,12 @@ class SketchWorkspaceView(
                 val sampled=sample.getPixel(0,0)
                 sample.recycle()
                 val finalCol = if (Color.alpha(sampled) < 20) modEngine.resolveUiPalette().paperTint else sampled
-                brushAndColorModal.colorState.setFromColorInt(finalCol, recordPrevious = true)
+                brushAndColorModal.colorState.setFromColorInt(finalCol, recordPrevious = event.actionMasked==MotionEvent.ACTION_DOWN)
                 brushAndColorModal.colorState.pushToHistory(finalCol)
-                if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    isCanvasEyedropperActive = false
-                }
                 showBanner(String.format(java.util.Locale.ROOT,"Picked #%06X", 0xFFFFFF and finalCol))
                 invalidate()
             }
-            if (event.actionMasked == MotionEvent.ACTION_UP) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL) {
                 isCanvasEyedropperActive = false
                 brushAndColorModal.syncPaper()
             }
@@ -1682,6 +1730,7 @@ class SketchWorkspaceView(
             abortPresetLongPress()
             activeTemporalStroke = null
             pendingStrokeSamples.clear()
+            if(strokeCommittedToBitmap)desk.finishStroke()
             isDrawingStroke = false
             strokeCommittedToBitmap = false
 
@@ -1703,7 +1752,8 @@ class SketchWorkspaceView(
             } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
                 val dx = midX - prevMidX
                 val dy = midY - prevMidY
-                val scaleFactor = (dist / prevPinchDist).coerceIn(0.5f, 2.0f)
+                val zoom=userTransformMatrix.mapRadius(1f).coerceAtLeast(.001f)
+                val scaleFactor = (zoom*(dist / prevPinchDist).coerceIn(0.5f, 2.0f)).coerceIn(.08f,160f)/zoom
 
                 var dAngle = angle - prevPinchAngle
                 if (dAngle > 180f) dAngle -= 360f
@@ -1746,7 +1796,7 @@ class SketchWorkspaceView(
 
                 if (popupState == TopPopupState.NONE && y > topBarH) {
                     closeInlineEditor()
-                    val cPt = screenToCanvasPoint(x, y)
+                    val cPt = desk.snap(screenToCanvasPoint(x, y),true)
                     val bmp = project.ensureCanvasBitmap()
                     isDrawingStroke = true
                     smoothX = cPt.x
@@ -1762,7 +1812,7 @@ class SketchWorkspaceView(
                         val under = bmp.getPixel(sxInt, syInt)
                         smudgeCarryColor = if (Color.alpha(under) < 15) modEngine.resolveUiPalette().paperTint else under
                         pendingStrokeSamples.add(QueuedStrokeSample(PointF(cPt.x, cPt.y), lastPressure))
-                        if(studio.tool==0 && event.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS)commitPendingStrokeSamples()
+                        if(studio.tool==0 && desk.predict==0 && event.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS)commitPendingStrokeSamples()
                         invalidate()
                     }
                     return true
@@ -1864,6 +1914,7 @@ class SketchWorkspaceView(
                         stampSelectedBrushSegment(prevCanvasPt,lastCanvasPt,lastCanvasPt,lastPressure)
                         if(project.history.lost) showBanner("Insufficient memory for undo")
                     }
+                    if(strokeCommittedToBitmap){UnifiedBrushRenderer.ink.flush();desk.finishStroke()}
                     if(studio.open)studio.invalidateThumbs()
                     val strokeBrush=brushAndColorModal.selectedBrush()
                     RunLog.event("stroke style=${strokeBrush.iconStyle} type=${strokeBrush.brushType} scale=${viewMatrix.mapRadius(1f)} size=${strokeBrush.size} mode=${activeTemporalStroke?.kernel?:"raster"} dabs=${activeTemporalStroke?.nodes?.size?:dabCounter} durationMs=${event.eventTime-gestureDownTimeMs} undoLost=${project.history.lost}")
@@ -1902,6 +1953,7 @@ class SketchWorkspaceView(
                 abortPresetLongPress()
                 activeTemporalStroke = null
                 pendingStrokeSamples.clear()
+                if(strokeCommittedToBitmap)desk.finishStroke()
                 isDrawingStroke = false
                 strokeCommittedToBitmap = false
                 isDraggingPreset = false
@@ -1926,12 +1978,14 @@ class SketchWorkspaceView(
         inputXY[0]=if(i<0) e.x else e.getHistoricalX(i)
         inputXY[1]=if(i<0) e.y else e.getHistoricalY(i)
         inverseViewMatrix.mapPoints(inputXY)
-        val x=inputXY[0];val y=inputXY[1]
+        val adjusted=desk.snap(PointF(inputXY[0],inputXY[1]),false)
+        val x=adjusted.x;val y=adjusted.y
         if(!x.isFinite() || !y.isFinite()) return
         if(studio.tool!=0 && pendingStrokeSamples.isNotEmpty()){
             val first=pendingStrokeSamples[0]
             pendingStrokeSamples.clear()
             pendingStrokeSamples.add(first)
+            if(studio.tool==9){desk.draftStart=first.pt;desk.draftEnd=PointF(x,y)}
             for(pt in studio.points(first.pt,PointF(x,y)))pendingStrokeSamples.add(QueuedStrokeSample(pt,first.pressure))
             return
         }
@@ -1950,14 +2004,14 @@ class SketchWorkspaceView(
             pendingStrokeSamples.add(QueuedStrokeSample(PointF(lastCanvasPt.x,lastCanvasPt.y),lastPressure))
         }
         // A constant time response, independent of Android's batching and display refresh.
-        val weight=if(finish) 1f else 1f-kotlin.math.exp(-dt/9.5f)
+        val weight=if(finish) 1f else 1f-kotlin.math.exp(-dt/(9.5f+desk.steady*1.45f))
         smoothX+=(x-smoothX)*weight; smoothY+=(y-smoothY)*weight
         smoothPoint.set(smoothX,smoothY)
         if(!strokeCommittedToBitmap) {
             val prev=pendingStrokeSamples.last().pt
             if(prev.x!=smoothX || prev.y!=smoothY)
                 pendingStrokeSamples.add(QueuedStrokeSample(PointF(smoothX,smoothY),lastPressure))
-            if(studio.tool==0 && (at-gestureDownTimeMs>=42L || e.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS)) commitPendingStrokeSamples()
+            if(studio.tool==0 && desk.predict==0 && (at-gestureDownTimeMs>=42L || e.getToolType(0)==MotionEvent.TOOL_TYPE_STYLUS)) commitPendingStrokeSamples()
             return
         }
         if(smoothX==lastCanvasPt.x && smoothY==lastCanvasPt.y) return
@@ -1967,26 +2021,31 @@ class SketchWorkspaceView(
 
     private fun commitPendingStrokeSamples() {
         if (strokeCommittedToBitmap || pendingStrokeSamples.isEmpty()) return
+        if(studio.tool==0 && desk.predict>0 && pendingStrokeSamples.size>2){
+            val points=desk.predictPath(pendingStrokeSamples.map{it.pt})
+            for(i in points.indices)pendingStrokeSamples[i]=QueuedStrokeSample(points[i],pendingStrokeSamples[i].pressure)
+        }
         val chosen=brushAndColorModal.selectedBrush()
         val erased=brushAndColorModal.colorState.isColorlessEraser || chosen.brushType==SketchBrushType.ERASER
-        val animated=!erased && (chosen.modMode=="time_animated" || chosen.modMode=="vm_anim")
-        if(!project.active.shown || project.active.locked || erased && project.active.preserve){
+        val animated=(chosen.modMode=="time_animated" || chosen.modMode=="vm_anim")
+        if(!project.book.visible(project.active) || project.book.frozen(project.active) || erased && project.active.preserve){
             rejectStroke(if(!project.active.shown)"Layer hidden" else if(project.active.locked)"Layer locked" else "Alpha locked");return
         }
-        if(studio.tool>=8){
+        if(studio.tool in 8..10){
             val pt=pendingStrokeSamples.last().pt
-            studio.place(pt)
+            desk.place(pendingStrokeSamples.first().pt,pt)
             pendingStrokeSamples.clear();return
         }
         liveAgents.clear()
+        if(!desk.prepareStroke(animated)) {pendingStrokeSamples.clear();return}
         if(!try{project.beginPaint(animated,erased)}catch(_:OutOfMemoryError){false}){
             rejectStroke("Layer memory limit");return
         }
         studio.invalidateThumbs()
         strokeCommittedToBitmap=true
-        maskTool=if(erased && project.pass.op==2)chosen.copy(id="bMask",brushType=SketchBrushType.STANDARD,
-            modMode="",modParams=emptyMap(),iconStyle=if(chosen.iconStyle==BrushIconStyle.SOFT_ERASER)BrushIconStyle.SOFT_ERASER else BrushIconStyle.HARD_ERASER) else null
-        
+        desk.beginStroke()
+        maskTool=if(erased && project.pass.op==2 && chosen.brushType==SketchBrushType.ERASER)
+            chosen.copy(brushType=SketchBrushType.STANDARD) else null
         if (!brushAndColorModal.colorState.isColorlessEraser) {
             brushAndColorModal.colorState.pushToHistory(brushAndColorModal.colorState.currentColor)
         }
@@ -2003,7 +2062,7 @@ class SketchWorkspaceView(
             val spk = (activeBrush.modParams["sparks"]?.toIntOrNull() ?: 3).coerceIn(0, 6)
             val hShift = activeBrush.modParams["hue_shift"]?.toFloatOrNull() ?: 45f
             val vmCode = if (activeBrush.modMode == "vm_anim") (activeBrush.modParams["code"] ?: "") else ""
-            val ts = TemporalAnimatedStroke(brushAndColorModal.colorState.currentColor, spd, wv, spk, hShift, vmCode = vmCode)
+            val ts = TemporalAnimatedStroke(brushAndColorModal.colorState.currentColor, spd, wv, spk, hShift, vmCode = vmCode,isErase=erased,motionProfile=MotionControls.profile(activeBrush))
             project.temporalStrokes.add(ts)
             activeTemporalStroke = ts
             repeat(studio.copies-1){val other=ts.copy(nodes=MotionNodes());parallel.add(other);project.temporalStrokes.add(other)}
@@ -2082,15 +2141,15 @@ class SketchWorkspaceView(
         if(ts!=null) {
             val factor=(brush.sizeLightPressure+(brush.sizeHeavyPressure-brush.sizeLightPressure)*p)*.01f
             val r=max(1f,brush.size*.5f*factor.coerceIn(.1f,1.5f))
-            val alpha=(brush.opacity*2.55f).roundToInt().coerceIn(8,255)
+            val alpha=(brush.opacity*2.55f*(brush.opacityLightPressure+(brush.opacityHeavyPressure-brush.opacityLightPressure)*p)*.01f).roundToInt().coerceIn(1,255)
             val idx=ts.nodes.size
             if(idx==1) ts.nodes[0]=ts.nodes[0].copy(nx=-ty,ny=tx,tx=tx,ty=ty,tangentDeg=angle)
             ts.nodes.add(TemporalDabNode(x,y,-ty,tx,r,alpha,idx*.35f,tx,ty,angle,p,idx))
         } else {
             val state=brushAndColorModal.colorState
-            UnifiedBrushRenderer.livePhysicsAgents=liveAgents
+            UnifiedBrushRenderer.livePhysicsAgents=if(desk.selection==null)liveAgents else null
             UnifiedBrushRenderer.renderSingleDab(project.raster(),brush,x,y,angle,p,state.currentColor,
-                state.isColorlessEraser && maskTool==null,dabCounter++,false,procHistoryPts,project.canvasBitmap,carry,project.history)
+                state.isColorlessEraser && project.pass.op!=2,dabCounter++,false,procHistoryPts,project.canvasBitmap,carry,project.history)
         }
     }
 
@@ -2110,6 +2169,7 @@ class SketchWorkspaceView(
     }
 
     private fun handleTap(x: Float, y: Float) {
+        desk.cancelTransform()
         val zone = findHitZone(x, y)
         val sx = width / 1080f
         val pal = modEngine.resolveUiPalette()
@@ -2131,7 +2191,7 @@ class SketchWorkspaceView(
         when (zone.id) {
             "STUDIO_LAYERS"->{popupState=TopPopupState.NONE;studio.toggle()}
             "STUDIO_TOOLS"->{popupState=TopPopupState.NONE;studio.tools()}
-            "STUDIO_VIEW"->{popupState=TopPopupState.NONE;resetCanvasTransform();showBanner("Fit canvas")}
+            "STUDIO_VIEW"->{popupState=TopPopupState.NONE;desk.zen=true;invalidate()}
             "MENU_PREFS" -> {
                 popupState=TopPopupState.NONE
                 diagnosticScene()
@@ -2145,11 +2205,11 @@ class SketchWorkspaceView(
             }
 
             "TOP_BTN_UNDO" -> {
-                if (project.undo()) {liveAgents.clear();studio.invalidateThumbs();invalidate()}
+                stepHistory(false)
             }
 
             "TOP_BTN_REDO" -> {
-                if (project.redo()) {liveAgents.clear();studio.invalidateThumbs();invalidate()}
+                stepHistory(true)
             }
 
             "TOP_BTN_BRUSH" -> {
@@ -2272,8 +2332,8 @@ class SketchWorkspaceView(
             }
 
             "MENU_SAVE" -> {
-                popupState = TopPopupState.SAVE_MENU
-                invalidate()
+                popupState=TopPopupState.NONE
+                performAsyncSave(false,null);invalidate()
             }
 
             "MENU_IMPORT" -> {
@@ -2285,8 +2345,8 @@ class SketchWorkspaceView(
             }
 
             "MENU_SHARE" -> {
-                popupState = TopPopupState.SHARE_EXPORT_MAIN
-                invalidate()
+                popupState=TopPopupState.NONE
+                exportPanel();invalidate()
             }
 
             "MENU_MODS" -> {
@@ -2508,7 +2568,7 @@ class SketchWorkspaceView(
         dropRenderCaches()
         project.releaseAll()
         project=candidate
-        studio.reset()
+        studio.reset();desk.reset();session.changed()
         return true
     }
 
@@ -2530,10 +2590,16 @@ class SketchWorkspaceView(
         }
     }
 
-    internal fun installImported(data:ImportResult,name:String) {
+    internal fun installImported(data:ImportResult,name:String,uri:String?=null) {
         val b=data.bitmap
         val p=SketchProjectState(name.ifBlank { SketchProjectState.nextDefaultName() },b.width,b.height,true)
-        if(data.book!=null)p.book=data.book else {p.canvasBitmap=b;p.temporalStrokes.addAll(data.strokes)}
+        p.destination=uri
+        p.reviewOverwrite=uri!=null && data.status.startsWith("Flat TIFF")
+        p.isSavedOnce=uri!=null
+        if(data.book!=null)p.book=data.book else {
+            p.canvasBitmap=b;p.temporalStrokes.addAll(data.strokes)
+            if(data.status.startsWith("Flat TIFF"))p.book.paper.visible=false
+        }
         if(!installProject(p)){b.recycle();return}
         animStartNano=System.nanoTime()-(data.clock*1e9).toLong()
         resetCanvasTransform()
@@ -2603,154 +2669,101 @@ class SketchWorkspaceView(
         dialog.show()
     }
 
-    /**
-     * Background Thread Saver with Multi-Click Guard & Non-Closable Saving Modal.
-     */
-    private fun performAsyncSave(asCopy: Boolean, onAfterSave: (() -> Unit)?) {
-        if (isSavingInProgress) return
-        closeInlineEditor()
-        savingModalTitle = "Saving sketch..."
-        savingModalSubtitle = "${project.width} × ${project.height} px (PNG + TIFF)"
-        savingProgressFraction = -1f
-        stopAgents()
-        isSavingInProgress = true
-        popupState = TopPopupState.NONE
-        invalidate()
-
-        val paperTint = modEngine.resolveUiPalette().paperTint
-        val appCtx = context.applicationContext
-        val snapTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.book.tracks()
-
-        Thread {
-            val op="project ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
-            val begun=RunLog.begin(op)
-            val res = try { ProjectStorageManager.saveProjectToDevice(
-                context = appCtx,
-                project = project,
-                asCopy = asCopy,
-                paperColor = paperTint,
-                snapshotTimeSec = snapTimeSec,
-                temporalStrokesSnapshot = temporalSnapshot
-            )
-            }catch(e:Throwable){Result.failure<String>(e)}
-            RunLog.end(op,begun,res.exceptionOrNull())
-            post {
-                isSavingInProgress = false
-                savingProgressFraction = -1f
-                res.onSuccess { path ->
-                    project.isSavedOnce = true
-                    project.isDirty = false
-                    project.lastSavedPath = path
-                    showBanner(if (asCopy) "Saved Copy -> $path" else "Saved -> $path")
-                    onAfterSave?.invoke()
-                }.onFailure { err ->
-                    showBanner("Save failed: ${err.message}")
-                }
-                invalidate()
+    private fun exportPanel(){
+        val panel=Palette(this,"Export","${project.width} × ${project.height} px")
+        val share=android.widget.CheckBox(context).apply{
+            text="Share instead of saving";setTextColor(Color.WHITE);textSize=14f
+            buttonTintList=android.content.res.ColorStateList.valueOf(panel.blue)
+        }
+        panel.body.addView(share,-1,panel.dp(43))
+        val duration=android.widget.EditText(context).apply{
+            inputType=android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(formatDurationClean(animExportDurationSec))
+            textSize=15f;setTextColor(panel.blue);setSelectAllOnFocus(true)
+            gravity=android.view.Gravity.CENTER
+        }
+        fun send(kind:String){
+            val seconds=duration.text.toString().replace(',','.').toFloatOrNull()
+            if(seconds!=null && seconds.isFinite()){
+                animExportDurationSec=seconds.coerceIn(.5f,60f)
+                animDurationInputStr=formatDurationClean(animExportDurationSec)
+                ProjectStorageManager.saveAnimDuration(context,animExportDurationSec)
             }
-        }.start()
+            val film=AnimatedExportFormat.values().firstOrNull{it.ext.equals(kind,true)}
+            popupState=if(share.isChecked)TopPopupState.SHARE_AS_MENU else TopPopupState.NONE
+            if(film!=null)performAsyncAnimatedSave(film) else performAsyncStaticFormatExport(kind)
+            popupState=TopPopupState.NONE
+        }
+        panel.section("Image")
+        panel.grid(listOf("PNG","JPG","TIF").map{kind->Card(kind,if(kind=="TIF")"layers" else "image"){send(kind)}})
+        val row=panel.box(true)
+        row.addView(panel.label("Animation length (s)",14),android.widget.LinearLayout.LayoutParams(0,-2,1f))
+        row.addView(duration,panel.dp(85),panel.dp(48));panel.body.addView(row,-1,-2)
+        panel.grid(listOf("MP4","WebM","GIF").map{kind->Card(kind,"movie"){send(kind)}})
+        panel.show()
     }
-
-    private fun performAsyncStaticFormatExport(formatCode: String) {
-        if (isSavingInProgress) return
+    private fun performAsyncSave(asCopy:Boolean,onAfterSave:(()->Unit)?){
+        if(!asCopy && project.reviewOverwrite){
+            val p=Palette(this,"Replace imported TIFF?","This replaces the original file with editable layers and a flattened image. Additional pages and unsupported metadata will be lost.")
+            p.button("Cancel",false){}
+            p.button("Replace"){publish("TIF",false,onAfterSave=onAfterSave)}
+            p.show();return
+        }
+        publish("TIF",asCopy,onAfterSave=onAfterSave)
+    }
+    private fun performAsyncStaticFormatExport(formatCode:String)=publish(formatCode,true,export=true)
+    private fun performAsyncAnimatedSave(format:AnimatedExportFormat)=publish(format.ext.uppercase(),true,format,true)
+    private fun publish(kind:String,copy:Boolean,video:AnimatedExportFormat?=null,export:Boolean=false,onAfterSave:(()->Unit)?=null){
+        if(isSavingInProgress || SaveService.busy){showBanner("A file is already saving");return}
         closeInlineEditor()
-        savingModalTitle = "Exporting $formatCode..."
-        savingModalSubtitle = "${project.width} × ${project.height} px"
-        savingProgressFraction = -1f
         stopAgents()
-        isSavingInProgress = true
-        val sharing=popupState==TopPopupState.SHARE_AS_MENU
-        popupState = TopPopupState.NONE
-        invalidate()
-
-        val paperTint = modEngine.resolveUiPalette().paperTint
-        val appCtx = context.applicationContext
-        val snapTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.book.tracks()
-
-        Thread {
+        val live=project
+        val state=session.currentRevision
+        val frozen=try{live.frozenCopy()}catch(e:Throwable){
+            RunLog.error("snapshot",e);showBanner("Unable to freeze layers for export");return
+        }
+        val app=context.applicationContext
+        val paper=modEngine.resolveUiPalette().paperTint
+        val time=now()
+        val length=animExportDurationSec.coerceIn(.5f,60f)
+        val sharing=export && popupState==TopPopupState.SHARE_AS_MENU
+        var shared:Pair<java.io.File,String>?=null
+        popupState=TopPopupState.NONE;invalidate()
+        val title=live.name.take(40).ifBlank{"Drawing"}+" · "+kind
+        SaveService.submit(this,title,{progress->
             StudioShare.begin(sharing)
-            val op="static $formatCode ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
-            val begun=RunLog.begin(op)
-            val res = try { ProjectStorageManager.exportStaticFormatToDevice(
-                context = appCtx,
-                project = project,
-                formatCode = formatCode,
-                paperColor = paperTint,
-                snapshotTimeSec = snapTimeSec,
-                temporalStrokesSnapshot = temporalSnapshot
-            )
-            }catch(e:Throwable){Result.failure<String>(e)}
-            val shared=StudioShare.finish()
-            RunLog.end(op,begun,res.exceptionOrNull())
-            post {
-                isSavingInProgress = false
-                savingProgressFraction = -1f
-                res.onSuccess { path ->
-                    if(shared!=null){StudioShare.launch(this,shared);return@onSuccess}
-                    showBanner("Exported $formatCode -> $path")
-                }.onFailure { err ->
-                    showBanner("Export failed: ${err.message}")
+            try{
+                val tracks=frozen.book.tracks()
+                when{
+                    video!=null->ProjectStorageManager.saveAnimatedProjectToDevice(
+                        context=app,project=frozen,format=video,paperColor=paper,startTimeSec=time,durationSec=length,
+                        temporalStrokesSnapshot=tracks,onProgress=progress)
+                    export->ProjectStorageManager.exportStaticFormatToDevice(app,frozen,kind,paper,time,tracks)
+                    else->ProjectStorageManager.saveProjectToDevice(app,frozen,copy,paper,time,tracks)
+                }.getOrThrow()
+            }finally{shared=StudioShare.finish()}
+        }){result->
+            val target=frozen.destination
+            frozen.releaseAll()
+            result.onSuccess{path->
+                val unchanged=project===live && session.currentRevision==state && !isDrawingStroke
+                if(!copy && project===live){
+                    live.destination=target;live.reviewOverwrite=false
+                    live.lastSavedPath=path;live.isSavedOnce=true
+                    if(unchanged)live.isDirty=false
+                    session.changed()
+                    if(!hasWindowFocus())session.checkpoint(true)
                 }
-                invalidate()
-            }
-        }.start()
+                val item=shared
+                if(item!=null && isAttachedToWindow)StudioShare.launch(this,item)
+                else showBanner("Saved $kind · $path")
+                if(unchanged && isAttachedToWindow)onAfterSave?.invoke()
+                else if(onAfterSave!=null)showBanner("Saved snapshot · newer edits kept open")
+            }.onFailure{e->showBanner("Save failed · "+(e.message?:"Check storage"))}
+            invalidate()
+        }
     }
 
-    private fun performAsyncAnimatedSave(format: AnimatedExportFormat) {
-        if (isSavingInProgress) return
-        closeInlineEditor()
-        savingModalTitle = "Encoding ${format.ext.uppercase()}..."
-        savingModalSubtitle = "Preparing high-bitrate encoder..."
-        savingProgressFraction = 0.02f
-        stopAgents()
-        isSavingInProgress = true
-        val sharing=popupState==TopPopupState.SHARE_AS_MENU
-        popupState = TopPopupState.NONE
-        invalidate()
-
-        val paperTint = modEngine.resolveUiPalette().paperTint
-        val appCtx = context.applicationContext
-        val startTimeSec = (System.nanoTime() - animStartNano) / 1_000_000_000f
-        val temporalSnapshot = project.book.tracks()
-
-        val chosenDur = animExportDurationSec.coerceIn(0.5f, 60f)
-        Thread {
-            StudioShare.begin(sharing)
-            val op="animated ${format.ext} ${project.width}x${project.height} tracks=${temporalSnapshot.size}"
-            val begun=RunLog.begin(op)
-            val res = try { ProjectStorageManager.saveAnimatedProjectToDevice(
-                context = appCtx,
-                project = project,
-                format = format,
-                paperColor = paperTint,
-                startTimeSec = startTimeSec,
-                durationSec = chosenDur,
-                temporalStrokesSnapshot = temporalSnapshot,
-                onProgress = { frac, statusText ->
-                    if((frac*100).toInt()/10!=(savingProgressFraction*100).toInt()/10)RunLog.event("progress ${statusText.take(120)}")
-                    savingProgressFraction = frac
-                    savingModalSubtitle = statusText
-                    postInvalidateOnAnimation()
-                }
-            )
-            }catch(e:Throwable){Result.failure<String>(e)}
-            val shared=StudioShare.finish()
-            RunLog.end(op,begun,res.exceptionOrNull())
-            post {
-                isSavingInProgress = false
-                savingProgressFraction = -1f
-                res.onSuccess { path ->
-                    if(shared!=null){StudioShare.launch(this,shared);return@onSuccess}
-                    showBanner("Saved ${format.ext.uppercase()} -> $path")
-                }.onFailure { err ->
-                    showBanner("${format.ext.uppercase()} export failed: ${err.message}")
-                }
-                invalidate()
-            }
-        }.start()
-    }
 
     fun showSimpleInputModal(title: String, initialValue: String, onConfirm: (String) -> Unit) {
         val root = LinearLayout(context).apply {
