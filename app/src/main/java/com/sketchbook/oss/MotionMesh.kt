@@ -13,11 +13,20 @@ import kotlin.math.*
  */
 @TargetApi(34)
 internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
-    private class Chunk(val mesh:Mesh,val bounds:RectF,val count:Int,val revision:Int,val cost:Int)
+    private class Chunk(val mesh:Mesh,val bounds:RectF,val count:Int,val revision:Int,val cost:Int,
+        val group:Array<TemporalAnimatedStroke>?=null,val versions:IntArray?=null){
+        fun valid(list:List<TemporalAnimatedStroke>,at:Int,n:Int):Boolean {
+            val old=group ?: return false
+            if(old.size!=n)return false
+            for(i in old.indices)if(old[i]!==list[at+i]||versions!![i]!=old[i].nodes.blocks[0].revision)return false
+            return true
+        }
+    }
     private val cache=LinkedHashMap<MotionNodes.Block,Chunk>(64,.75f,true)
     private var bytes=0
     private val paint=Paint().apply { color=Color.WHITE }
     private val specs=arrayOfNulls<MeshSpecification>(30)
+    private val compact=BooleanArray(30){it==0||it==2}
     private val disabled=BooleanArray(30)
     private val clip=Rect()
     private val parts=intArrayOf(3,4,13,0,3,17,3,7,5,3,6,4,5,4,2,5,5,8,4,3,3,4,6,6,3,7,2,5,1,3)
@@ -29,15 +38,38 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
 
     private var budget=0L
     fun begin(){submitted=0;rebuilt=0;fallback=0;batches=0;budget=0L}
+    private fun inView(b:MotionNodes.Block,mode:Int,extra:Float):Boolean{
+        val r=when(mode){0->b.discs;2->b.gears;else->return b.visible(clip,extra)}
+        return r.left-extra<=clip.right && r.right+extra>=clip.left && r.top-extra<=clip.bottom && r.bottom+extra>=clip.top
+    }
+    private fun store(key:MotionNodes.Block,entry:Chunk){
+        bytes+=entry.cost-(cache.put(key,entry)?.cost?:0)
+        while(bytes>40*1024*1024){
+            val iter=cache.entries.iterator()
+            bytes-=iter.next().value.cost;iter.remove()
+        }
+    }
+    private fun uniforms(mesh:Mesh,s:TemporalAnimatedStroke,time:Float,px:Float) {
+        mesh.setFloatUniform("clockPx",if(s.kernel==0)time else time*s.speed/3.8f,px)
+        if(s.kernel==2 && compact[2])mesh.setFloatUniform("viewportBox",
+            clip.left.toFloat(),clip.top.toFloat(),clip.right.toFloat(),clip.bottom.toFloat())
+    }
+
     fun render(c:Canvas,strokes:List<TemporalAnimatedStroke>,bitmap:Bitmap,time:Float,scale:Float,append:Boolean=false) {
         if(!append)begin()
         if(!c.getClipBounds(clip))return
         val px=1f/scale.coerceIn(.00001f,1e5f)
+        var next=0
         for(n in strokes.indices){
+            if(n<next)continue
             val s=strokes[n]
             val mode=s.kernel
             if(s.nodes.size==0)continue
-            val cost=if(mode<0)0 else s.nodes.size.toLong()*parts[mode]*(if(mode==1)268L else 204L)
+            val extra=abs(s.waveAmp)+px*2
+            if(s.motionProfile==null && (mode==0||mode==2) && s.nodes.size<=32 &&
+                !inView(s.nodes.blocks[0],mode,extra))continue
+            var perDab=if(mode<0)0L else parts[mode]*(if(compact[mode])140L else if(mode==1)268L else 204L)
+            val cost=s.nodes.size*perDab
             if(s.motionProfile!=null || mode<0 || parts[mode]==0 || disabled[mode] || cost+budget>36L*1024*1024){
                 fallback+=s.nodes.size
                 vm.motion.render(c,null,strokes,bitmap,time,n,n+1)
@@ -46,34 +78,66 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
             budget+=cost
             var drawn=false
             try {
-                val spec=specs[mode] ?: specification(mode).also {
+                val spec=specs[mode] ?: (try {
+                    specification(mode,compact[mode])
+                } catch(problem:RuntimeException) {
+                    if(!compact[mode])throw problem
+                    compact[mode]=false
+                    perDab=204L*parts[mode]
+                    budget+=s.nodes.size*perDab-cost
+                    RunLog.error("compact_$mode",problem)
+                    specification(mode,false)
+                }).also {
                     specs[mode]=it; RunLog.event("mesh ready kernel=$mode")
                 }
                 paint.blendMode=if(s.isErase) BlendMode.DST_OUT else BlendMode.SRC_OVER
                 val blocks=s.nodes.blocks
-                val extra=abs(s.waveAmp)+px*2
+                // Batch only adjacent, compatible one-block strokes in painter order.
+                // Ribbons use the previous dab and must never bridge two strokes.
+                if(mode!=1 && blocks.size==1 && scale<=8f && blocks[0].visible(clip,extra)){
+                    var stop=n+1
+                    var total=s.nodes.size
+                    val cap=min(1024,16000/parts[mode])
+                    while(stop<strokes.size){
+                        val other=strokes[stop]
+                        val length=other.nodes.size
+                        if(length !in 1..32 || total+length>cap || other.kernel!=mode ||
+                           other.motionProfile!=null || other.isErase!=s.isErase || other.color!=s.color ||
+                           other.speed!=s.speed || other.waveAmp!=s.waveAmp || other.hueShift!=s.hueShift ||
+                           budget+(total+length-s.nodes.size)*perDab>36L*1024*1024 ||
+                           !inView(other.nodes.blocks[0],mode,extra))break
+                        total+=length;stop++
+                    }
+                    if(stop>n+1){
+                        val key=blocks[0]
+                        var entry=cache[key]
+                        if(entry==null||!entry.valid(strokes,n,stop-n)){
+                            val members=Array(stop-n){strokes[n+it]}
+                            entry=build(s,0,members.size,spec,total,members)
+                            store(key,entry);rebuilt+=total
+                        }
+                        uniforms(entry.mesh,s,time,px)
+                        c.drawMesh(entry.mesh,BlendMode.DST,paint)
+                        budget+=(total-s.nodes.size)*perDab
+                        submitted+=total;batches++;next=stop;continue
+                    }
+                }
                 var start=0
                 while(start<blocks.size){
                     // Only the last 1–32 dabs change with input. Merge completed blocks by powers of two.
                     val full=s.nodes.size/32-start
-                    val end=start+if(full>0)Integer.highestOneBit(min(full,8)) else 1
+                    val end=start+if(full>0)Integer.highestOneBit(min(full,if(scale>=8f && (mode==0||mode==2))1 else 8)) else 1
                     val key=blocks[start]
                     val count=32*(end-start-1)+blocks[end-1].count
                     var visible=false
-                    for(j in start until end) if(blocks[j].visible(clip,extra)){ visible=true;break }
+                    for(j in start until end) if(inView(blocks[j],mode,extra)){ visible=true;break }
                     if(visible){
                         var entry=cache[key]
-                        if(entry==null || entry.count!=count || entry.revision!=blocks[end-1].revision){
-                            if(entry!=null)bytes-=cache.remove(key)!!.cost
+                        if(entry==null || entry.group!=null || entry.count!=count || entry.revision!=blocks[end-1].revision){
                             entry=build(s,start,end,spec,count)
-                            cache[key]=entry;bytes+=entry.cost
-                            rebuilt+=count
-                            while(bytes>40*1024*1024){
-                                val iter=cache.entries.iterator()
-                                bytes-=iter.next().value.cost;iter.remove()
-                            }
+                            store(key,entry);rebuilt+=count
                         }
-                        entry.mesh.setFloatUniform("clockPx",if(mode==0)time else time*s.speed/3.8f,px)
+                        uniforms(entry.mesh,s,time,px)
                         c.drawMesh(entry.mesh,BlendMode.DST,paint)
                         drawn=true;submitted+=count;batches++
                     }
@@ -89,28 +153,37 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
         }
     }
 
-    private fun build(s:TemporalAnimatedStroke,start:Int,end:Int,spec:MeshSpecification,count:Int):Chunk {
+    private fun build(s:TemporalAnimatedStroke,start:Int,end:Int,spec:MeshSpecification,count:Int,group:Array<TemporalAnimatedStroke>?=null):Chunk {
         val blocks=s.nodes.blocks
         val quads=count*parts[s.kernel]
         val ribbon=s.kernel==1
-        val stride=if(ribbon)64 else 48
+        val packed=compact[s.kernel]
+        val stride=if(packed)32 else if(ribbon)64 else 48
         val verts=ByteBuffer.allocateDirect(quads*4*stride).order(ByteOrder.nativeOrder()).asFloatBuffer()
         val indices=ByteBuffer.allocateDirect(quads*12).order(ByteOrder.nativeOrder()).asShortBuffer()
         val bounds=RectF()
         var idx=0
         for(b in start until end){
-            val block=blocks[b]
+            val block=group?.get(b)?.nodes?.blocks?.get(0)?:blocks[b]
             bounds.union(block.left,block.top,block.right,block.bottom)
             val f=block.f
             for(k in 0 until block.count){
                 val j=k*12
-                val prev=if(k==0 && b>0) blocks[b-1].f else f
+                val prev=if(ribbon && k==0 && b>0) blocks[b-1].f else f
                 val pj=if(k>0)j-12 else if(b==0)0 else 372
-                val previousR=if(b==0 && k==0)0f else prev[pj+4]
+                val previousR=if(!ribbon || b==0 && k==0)0f else prev[pj+4]
                 for(part in 0 until parts[s.kernel]){
                     for(v in 0..3){
                         verts.put(f,j,4)
-                        verts.put(f[j+4]).put(f[j+5]).put(f[j+11]).put(if(ribbon)previousR else f[j+6])
+                        verts.put(f[j+4]).put(f[j+5])
+                        if(packed){
+                            // Exact small integer, leaving all coordinates and opacities full precision.
+                            val code=(part*4+v).toFloat()
+                            if(s.kernel==0)verts.put(code).put(f[j+6])
+                            else verts.put(f[j+11]).put(code)
+                            continue
+                        }
+                        verts.put(f[j+11]).put(if(ribbon)previousR else f[j+6])
                         verts.put(if(v==0||v==3)-1f else 1f).put(if(v<2)-1f else 1f)
                         verts.put(part.toFloat()).put(f[j+9])
                         if(ribbon) verts.put(prev[pj]).put(prev[pj+1]).put(prev[pj+2]).put(prev[pj+3])
@@ -127,20 +200,47 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
         val mesh=Mesh(spec,Mesh.TRIANGLES,verts,idx,indices,bounds)
         mesh.setFloatUniform("hsl",Color.red(s.color)/255f,Color.green(s.color)/255f,Color.blue(s.color)/255f)
         if(s.kernel==0)mesh.setFloatUniform("glow",s.speed,s.waveAmp,s.hueShift)
-        return Chunk(mesh,bounds,count,blocks[end-1].revision,quads*(stride*4+12))
+        return Chunk(mesh,bounds,count,if(group==null)blocks[end-1].revision else 0,quads*(stride*4+12),group,
+            group?.let{g->IntArray(g.size){g[it].nodes.blocks[0].revision}})
     }
 
     companion object {
-        fun specification(mode:Int):MeshSpecification {
+        fun specification(mode:Int,packed:Boolean=false):MeshSpecification {
             val base=arrayOf(Attribute(TYPE_FLOAT4,0,"basis"),Attribute(TYPE_FLOAT4,16,"params"),
                 Attribute(TYPE_FLOAT4,32,"quad"))
-            val attrs=if(mode==1)base+Attribute(TYPE_FLOAT4,48,"previous") else base
+            val attrs=if(packed)arrayOf(base[0],base[1]) else if(mode==1)base+Attribute(TYPE_FLOAT4,48,"previous") else base
             return make(attrs,attrs.size*16,
                 arrayOf(Varying(TYPE_FLOAT4,"ink"),Varying(TYPE_FLOAT4,"metric"),Varying(TYPE_FLOAT3,"edge")),
-                vertex(mode),fragment)
+                vertex(mode,packed),if(!packed)fragment else if(mode==0)discFragment else gearFragment)
         }
 
         // Signed distances are in canvas pixels, with one screen pixel of edge coverage.
+        private const val discFragment="""
+            float2 main(const Varyings v, out float4 outColor){
+                float2 q=v.metric.xy;
+                float dist=length(float2(max(abs(q.x)-v.metric.z,0.0),q.y))-v.metric.w;
+                float a=v.ink.a*clamp(0.5-dist/v.edge.y,0.0,1.0);
+                outColor=float4(v.ink.rgb*a,a);
+                return v.position;
+            }
+        """
+        private const val gearFragment="""
+            float2 main(const Varyings v, out float4 outColor){
+                float2 q=v.metric.xy;
+                float len=v.metric.z;float rad=v.metric.w;
+                float dist=length(float2(max(abs(q.x)-len,0.0),q.y))-rad;
+                if(v.edge.x==1.0)dist=abs(length(q)-len)-rad;
+                float u=0.5-dist/v.edge.y;
+                float a=v.ink.a*clamp(u,0.0,1.0);
+                if(v.edge.z>0.05 && rad>=2.0){
+                    float f=rad*v.edge.z/v.edge.y;
+                    a*=0.42;
+                    a+=(1.0-a)*v.ink.a*0.86*clamp(u-0.65*f,0.0,1.0);
+                }
+                outColor=float4(v.ink.rgb*a,a);
+                return v.position;
+            }
+        """
         const val fragment="""
             float2 main(const Varyings v, out float4 outColor) {
                 float2 q=v.metric.xy;
@@ -181,7 +281,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                 return v.position;
             }
         """
-        fun vertex(mode:Int):String {
+        fun vertex(mode:Int,packed:Boolean=false):String {
             val body=when(mode){
             0->"""
               float phase=b.params.w;
@@ -447,6 +547,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
             return """
             uniform float2 clockPx;
             uniform float3 hsl;
+            ${if(packed && mode==2)"uniform float4 viewportBox;" else ""}
             ${if(mode==0)"uniform float3 glow;" else ""}
             float3 pigment(float h,float s,float l) {
                 float3 w=abs(fract(float3(h/360.0)+float3(0.0,0.66666667,0.33333333))*6.0-3.0);
@@ -458,12 +559,28 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                 float px=clockPx.y;
                 float h=hsl.x; float s=hsl.y; float l=hsl.z;
                 float i=b.params.z;float r=b.params.x;float a=clamp(b.params.y/255.0,0.02,1.0);
-                float k=b.quad.z;float2 uv=b.quad.xy;
+                ${if(packed) """
+                float code=${if(mode==0)"b.params.z" else "b.params.w"};
+                float k=floor(code*0.25);
+                float corner=code-k*4.0;
+                float2 uv=float2((corner==0.0 || corner==3.0)?-1.0:1.0,corner<2.0?-1.0:1.0);
+                """ else "float k=b.quad.z;float2 uv=b.quad.xy;"}
                 float2 normal=b.basis.zw;float2 pt=b.basis.xy;
                 float2 dir=float2(1.0,0.0);float2 special=pt;
                 float3 rgb=float3(0.0);float kind=0.0;float rad=0.0;float len=0.0;float soft=0.0;
                 { $body }
                 float2 q=uv*(float2(kind==2.0?len:rad+len,kind==1.0||kind==5.0?rad+len:rad)+px);
+                ${if(packed && mode==2)"""
+                // At extreme zoom the entire visible page can lie inside the ring's hole.
+                if(kind==1.0){
+                    float2 farCorner=max(abs(pt-viewportBox.xy),abs(pt-viewportBox.zw));
+                    float inner=len-rad-2.0*px;
+                    if(inner>0.0 && dot(farCorner,farCorner)<inner*inner){
+                        q=float2(0.0);
+                        a=0.0;
+                    }
+                }
+                """ else ""}
                 Varyings o;
                 o.position=kind==4.0?special:pt+dir*q.x+float2(-dir.y,dir.x)*q.y;
                 o.metric=float4(q,len,rad);o.ink=float4(hsl,a);o.edge=float3(kind,px,soft);

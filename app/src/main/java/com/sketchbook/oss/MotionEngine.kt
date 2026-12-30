@@ -39,7 +39,15 @@ class MotionNodes {
         var right = Float.NEGATIVE_INFINITY
         var bottom = Float.NEGATIVE_INFINITY
 
+        // Conservative animated extents for discs and rotating gears. Bounds only
+        // grow on edits. This keeps mutable blocks safe without rescanning them.
+        val discs=RectF()
+        val gears=RectF()
         fun include(x: Float, y: Float, r: Float) {
+            val outer=max(4f,abs(r)*2.24f+1f)
+            discs.union(x-outer,y-outer,x+outer,y+outer)
+            val gear=abs(r)*1.1f+3f
+            gears.union(x-gear,y-gear,x+gear,y+gear)
             val pad = r * 4f + 6f
             left = min(left, x - pad)
             top = min(top, y - pad)
@@ -120,6 +128,9 @@ class MotionNodes {
             val dst = Block()
             b.f.copyInto(dst.f)
             dst.count = b.count
+            dst.discs.set(b.discs)
+            dst.gears.set(b.gears)
+            dst.revision = b.revision
             dst.left = b.left
             dst.top = b.top
             dst.right = b.right
