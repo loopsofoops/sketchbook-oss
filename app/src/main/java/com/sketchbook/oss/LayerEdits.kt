@@ -40,7 +40,7 @@ internal object LayerEdits {
                 val tracks=p.tracks.mapTo(ArrayList()){st->
                     if(st.isErase)st else st.copy(color=map(st.color),nodes=st.nodes.duplicate())
                 }
-                Pass(b,tracks,p.op)
+                Pass(b,tracks,p.op).inherit(p)
             }
         }
         doc.pushUndoSnapshot()

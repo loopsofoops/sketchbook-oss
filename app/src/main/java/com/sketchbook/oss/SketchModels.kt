@@ -3,6 +3,7 @@ package com.sketchbook.oss
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Path
 import android.graphics.Color
 import android.os.Build
 import android.util.DisplayMetrics
@@ -396,7 +397,7 @@ class SketchProjectState(
         val needed=4L*width*height*n
         return book.bytes()+needed<=(Runtime.getRuntime().maxMemory()/2).coerceAtMost(384L shl 20)
     }
-    internal fun beginPaint(animated:Boolean,erase:Boolean):Boolean {
+    internal fun beginPaint(animated:Boolean,erase:Boolean,mask:Path?=null):Boolean {
         val target=active
         if(!book.visible(target) || book.frozen(target) || erase && target.preserve)return false
         val op=when{
@@ -404,12 +405,12 @@ class SketchProjectState(
             target.preserve->1
             else->0
         }
-        val split=op!=pass.op || !animated && temporalStrokes.isNotEmpty()
-        if(split && !canAdd())return false
+        val split=pass.warps.isNotEmpty() || pass.cut!==mask || op!=pass.op || !animated && temporalStrokes.isNotEmpty()
+        if(split && (!canAdd() || book.layers.sumOf{it.passes.size}>=1024))return false
         val next=if(split)Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888) else null
         pushUndoSnapshot()
         if(split){
-            target.passes.add(Pass(next,op=op));layerCanvas=null
+            target.passes.add(Pass(next,op=op).apply{cut=mask});layerCanvas=null
         }
         isDirty=true
         return true
@@ -451,7 +452,7 @@ class SketchProjectState(
     }
 
     fun hasAnimatedStrokes(): Boolean {
-        return book.layers.any{book.visible(it) && it.animated()}
+        return (book.paper.visible && book.paper.score.isNotEmpty()) || book.layers.any{book.visible(it) && it.animated()}
     }
 
     fun calcMegapixels(): Float {

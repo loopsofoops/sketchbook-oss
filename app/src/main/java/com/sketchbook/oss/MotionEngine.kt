@@ -413,6 +413,10 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
                 h = ts.hsl[0]
                 s = ts.hsl[1]
                 l = ts.hsl[2]
+                if(Scores.isInk(ts.vmCode) && canvas!=null){
+                    scores.stroke(canvas,ts,t)
+                    continue
+                }
                 if (ts.kernel < 0) custom(ts, bitmap, t*ts.speed/3.8f) else builtIn(ts, if(ts.kernel==0)t else t*ts.speed/3.8f, clipped)
             }
             batch?.flush()
@@ -422,6 +426,7 @@ internal class MotionEngine(private val vm: BrushShaderVM) {
         }
     }
 
+    private val scores by lazy{InkPainter()}
     private fun custom(ts: TemporalAnimatedStroke, bitmap: Bitmap?, t: Float) {
         val program = vm.getCompiledProgram(ts.vmCode)
         if (program.bytecode.isEmpty()) return

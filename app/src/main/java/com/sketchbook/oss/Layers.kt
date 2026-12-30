@@ -5,7 +5,10 @@ import android.os.Build
 import kotlin.math.*
 
 internal class Pass(var pixels:Bitmap?=null, val tracks:MutableList<TemporalAnimatedStroke> = ArrayList(),val op:Int=0) {
-    fun snapshot()=Pass(pixels,ArrayList(tracks),op)
+    var cut:Path?=null
+    var warps:List<LiveWarp> = emptyList()
+    fun inherit(p:Pass)=apply{cut=p.cut;warps=p.warps}
+    fun snapshot()=Pass(pixels,ArrayList(tracks),op).inherit(this)
 }
 internal data class Folder(var name:String,var shown:Boolean=true,var locked:Boolean=false,var opacity:Int=100,var blend:Int=0)
 internal data class Lettering(val text:String,val x:Float,val y:Float,val size:Int,val color:Int,val face:Int,val bold:Boolean,val centered:Boolean)
@@ -13,13 +16,14 @@ internal data class ArtLayer(var name:String="Layer 1",var shown:Boolean=true,va
     var preserve:Boolean=false,var opacity:Int=100,var blend:Int=0,var label:Int=0,
     val passes:MutableList<Pass> = mutableListOf(Pass()),var folder:Int=0,var clipped:Boolean=false,
     var lettering:Lettering?=null,var kind:String="Paint") {
-    var preview:LayerPreview?=null
+    var draft:LiveWarp?=null
+    var buffers:WarpBuffers?=null
     fun snapshot()=copy(passes=passes.mapTo(ArrayList()){it.snapshot()})
     fun animated()=passes.any{it.tracks.isNotEmpty()}
 }
 internal data class Paper(var visible:Boolean=true,var color:Int=Color.WHITE,var pattern:Int=0,
     var pitch:Int=64,var strength:Int=20,var custom:Boolean=false,
-    var gradient:Int=0,var second:Int=0xffd7e5fa.toInt(),var angle:Int=90,var rule:Int=0)
+    var gradient:Int=0,var second:Int=0xffd7e5fa.toInt(),var angle:Int=90,var rule:Int=0,var score:String="")
 internal data class Book(val layers:MutableList<ArtLayer> = mutableListOf(ArtLayer()),var index:Int=0,
     val paper:Paper=Paper(),val labels:MutableList<String> = MutableList(16){"Label ${it+1}"},val groups:MutableMap<Int,Folder> = linkedMapOf()) {
     val active get()=layers[index]
@@ -30,7 +34,7 @@ internal data class Book(val layers:MutableList<ArtLayer> = mutableListOf(ArtLay
         for(i in layers.indices)if(i==0 || layers[i-1].folder!=layers[i].folder)layers[i].clipped=false
     }
     fun snapshot()=Book(layers.mapTo(ArrayList()){it.snapshot()},index,paper.copy(),ArrayList(labels),groups.mapValuesTo(linkedMapOf()){it.value.copy()})
-    fun bytes()=layers.sumOf{l->l.passes.sumOf{it.pixels?.allocationByteCount?.toLong()?:0L}}
+    fun bytes()=layers.sumOf{l->(l.buffers?.bytes()?:0L)+l.passes.sumOf{it.pixels?.allocationByteCount?.toLong()?:0L}}
     fun tracks()=layers.flatMap{l->l.passes.flatMap{it.tracks}}
 }
 internal object Papers {
@@ -74,7 +78,7 @@ internal object Papers {
         Canvas(b).run{drawRect(0f,0f,16f,16f,p);drawRect(16f,16f,32f,32f,p)}
         Paint().apply{shader=BitmapShader(b,Shader.TileMode.REPEAT,Shader.TileMode.REPEAT)}
     }
-    fun draw(c:Canvas,p:Paper,w:Float,h:Float,tint:Int=Color.WHITE) {
+    fun draw(c:Canvas,p:Paper,w:Float,h:Float,tint:Int=Color.WHITE,time:Float=0f) {
         if(!p.visible)return
         val base=if(p.custom)p.color else tint
         val fill=Paint(Paint.DITHER_FLAG).apply{color=base}
@@ -86,6 +90,7 @@ internal object Papers {
                 else RadialGradient(w/2,h/2,hypot(w,h)/2,base,p.second,Shader.TileMode.CLAMP)
         }
         c.drawRect(0f,0f,w,h,fill)
+        Scores.background(c,p.score,w,h,time)
         if(p.pattern!=0)c.drawRect(0f,0f,w,h,tile(p))
     }
 }
@@ -111,8 +116,43 @@ internal object Layers {
     fun layer(c:Canvas,p:SketchProjectState,l:ArtLayer,t:Float,vm:BrushShaderVM,
               mesh:MotionMesh?=null,scale:Float=1f,draw:((Bitmap)->Unit)?=null) {
         val w=p.width.toFloat();val h=p.height.toFloat()
-        l.preview?.let{it.draw(c);return}
-        for(pass in l.passes){
+        if(l.draft!=null || l.passes.any{it.warps.isNotEmpty()}){
+            // Preserve the original mesh path for whole-layer affine changes.
+            val whole=l.draft?:l.passes.last().warps.singleOrNull()
+            if(whole!=null && whole.mask==null && whole.pins.isEmpty() &&
+                l.passes.sumOf{it.warps.size}==(if(l.draft==null)1 else 0)){
+                val save=c.save()
+                try{
+                    c.concat(whole.matrix)
+                    c.clipRect(0f,0f,w,h)
+                    val zoom=scale*whole.matrix.mapRadius(1f)
+                    for(pass in l.passes)renderPass(c,p,pass,t,vm,mesh,zoom,null)
+                }finally{c.restoreToCount(save)}
+                return
+            }
+            val pool=l.buffers?:WarpBuffers().also{l.buffers=it}
+            var side=false
+            var image=pool.image(side,p.width,p.height)
+            image.eraseColor(0)
+            fun deform(warp:LiveWarp){
+                side=!side
+                val next=pool.image(side,p.width,p.height)
+                warp.draw(image,next)
+                image=next
+            }
+            for(pass in l.passes){
+                renderPass(Canvas(image),p,pass,t,vm,null,1f,null)
+                for(warp in pass.warps)deform(warp)
+            }
+            l.draft?.let{deform(it)}
+            c.drawBitmap(image,0f,0f,Paint(3))
+            return
+        }
+        for(pass in l.passes)renderPass(c,p,pass,t,vm,mesh,scale,draw)
+    }
+    private fun renderPass(c:Canvas,p:SketchProjectState,pass:Pass,t:Float,vm:BrushShaderVM,mesh:MotionMesh?,scale:Float,draw:((Bitmap)->Unit)?){
+            val w=p.width.toFloat();val h=p.height.toFloat()
+            val clip=pass.cut?.let{path->c.save().also{c.clipPath(path)}}
             val save=if(pass.op==0)0 else c.saveLayer(0f,0f,w,h,Paint().apply{
                 xfermode=PorterDuffXfermode(if(pass.op==1)PorterDuff.Mode.SRC_ATOP else PorterDuff.Mode.DST_OUT)})
             pass.pixels?.let{if(draw!=null)draw(it) else c.drawBitmap(it,0f,0f,null)}
@@ -122,7 +162,7 @@ internal object Layers {
                 else vm.motion.render(c,null,pass.tracks,pass.pixels,t)
             }
             if(save!=0)c.restoreToCount(save)
-        }
+            if(clip!=null)c.restoreToCount(clip)
     }
     fun compose(c:Canvas,p:SketchProjectState,t:Float,vm:BrushShaderVM,tint:Int=Color.WHITE,mesh:MotionMesh?=null,
                 scale:Float=1f,draw:((Bitmap)->Unit)?=null,output:Bitmap?=null) {
@@ -139,7 +179,7 @@ internal object Layers {
         }
         val isolate=output==null && (p.book.groups.values.any{it.blend!=0} || p.book.layers.any{it.shown && it.blend!=0})
         val stack=if(isolate)c.saveLayer(0f,0f,w,h,null) else 0
-        Papers.draw(c,p.book.paper,w,h,tint)
+        Papers.draw(c,p.book.paper,w,h,tint,t)
         if(nested && !special){
             // Keep ordinary groups and clipping chains on the GPU. Save the
             // base's alpha before applying the group or base blend to its parent.

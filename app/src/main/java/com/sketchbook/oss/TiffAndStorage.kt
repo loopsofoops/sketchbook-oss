@@ -449,7 +449,7 @@ object ProjectStorageManager {
             val renderer=BrushShaderVM()
             // Reuse only a completely static frozen project. Custom programs and hidden
             // tracks stay on the normal path so no temporal effect can be skipped.
-            val still=project!=null && project.book.layers.none{it.animated() || it.preview!=null}
+            val still=project!=null && project.book.paper.score.isEmpty() && project.book.layers.none{it.animated() || it.draft!=null}
             movie(context,baseName,srcW,srcH,durationSec,verifyOnly,onProgress,
                 sourceRate=if(still)1 else 0,sourceCount=if(still)1 else 0,clearsTarget=(project!=null)){b,dt,_ ->
                 if(project!=null)project.frame(b,startTimeSec+dt,renderer,true,paperColor)
@@ -526,7 +526,7 @@ object ProjectStorageManager {
 
             val vm = BrushShaderVM()
             for (ts in temporalStrokes) {
-                if (ts.kernel < 0) vm.getCompiledProgram(ts.vmCode)
+                if (ts.kernel < 0 && !Scores.isInk(ts.vmCode)) vm.getCompiledProgram(ts.vmCode)
             }
 
             val eglHelper = EglBitmapSurfaceRenderer(inputSurface, vidW, vidH, layerBmp.width, layerBmp.height).also { pendingEgl=it }
@@ -628,17 +628,18 @@ object ProjectStorageManager {
                           fps:Int,project:SketchProjectState?=null,onProgress:(Float,String)->Unit) {
         val warmupVm = BrushShaderVM()
         for (ts in temporalStrokes) {
-            if (ts.kernel < 0) warmupVm.getCompiledProgram(ts.vmCode)
+            if (ts.kernel < 0 && !Scores.isInk(ts.vmCode)) warmupVm.getCompiledProgram(ts.vmCode)
         }
 
         val hasEraseTemporal = temporalStrokes.any { it.isErase }
-        val prebakedBase = if (!hasEraseTemporal) createPrebakedStaticBuffer(gifW, gifH, layerBmp, paperColor) else null
+        val prebakedBase = if (project==null && !hasEraseTemporal) createPrebakedStaticBuffer(gifW, gifH, layerBmp, paperColor) else null
         val bayer4 = intArrayOf(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
         // Leave headroom for Android, the compositor and the active canvas on the T4x.
         val runtime=Runtime.getRuntime()
         val available=runtime.maxMemory()-(runtime.totalMemory()-runtime.freeMemory())
         val byMemory=(available/(gifW*gifH*12L+1048576L)).coerceIn(1,4).toInt()
-        val numWorkers = min(byMemory,(runtime.availableProcessors()-1).coerceIn(1,4))
+        val hasWarp=project?.book?.layers?.any{l->l.passes.any{it.warps.isNotEmpty()}}==true
+        val numWorkers = if(hasWarp)1 else min(byMemory,(runtime.availableProcessors()-1).coerceIn(1,4))
         val red=IntArray(4096)
         val green=IntArray(4096)
         val blue=IntArray(4096)

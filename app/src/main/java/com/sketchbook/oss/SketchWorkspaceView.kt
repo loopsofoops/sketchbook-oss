@@ -236,6 +236,7 @@ class SketchWorkspaceView(
     internal fun dropRenderCaches(){
         if(android.os.Build.VERSION.SDK_INT>=34)motionMesh?.clear()
         viewportRaster.reset()
+        project.book.layers.forEach{it.buffers=null}
     }
     internal fun diagnosticScene(){
         val m=motionMesh
@@ -502,7 +503,7 @@ class SketchWorkspaceView(
         }
 
         if(RunLog.draw(drawStart,motionTime))diagnosticScene()
-        if (!isSavingInProgress && (modEngine.hasActiveAnimations() || project.hasAnimatedStrokes() || liveAgents.isNotEmpty())) {
+        if (!isSavingInProgress && (modEngine.hasActiveAnimations() || project.hasAnimatedStrokes() || (popupState==TopPopupState.BRUSH_MENU && Scores.isInk(brushAndColorModal.selectedBrush().modParams["code"])) || liveAgents.isNotEmpty())) {
             postInvalidateOnAnimation()
         }
     }
@@ -2091,12 +2092,12 @@ class SketchWorkspaceView(
         }
         liveAgents.clear()
         if(!desk.prepareStroke(animated)) {pendingStrokeSamples.clear();return}
-        if(!try{project.beginPaint(animated,erased)}catch(_:OutOfMemoryError){false}){
+        if(!try{project.beginPaint(animated,erased,if(animated)desk.selection else null)}catch(_:OutOfMemoryError){false}){
             rejectStroke("Layer memory limit");return
         }
         studio.invalidateThumbs()
         strokeCommittedToBitmap=true
-        desk.beginStroke()
+        desk.beginStroke(animated)
         maskTool=if(erased && project.pass.op==2 && chosen.brushType==SketchBrushType.ERASER)
             chosen.copy(brushType=SketchBrushType.STANDARD) else null
         if (!brushAndColorModal.colorState.isColorlessEraser) {

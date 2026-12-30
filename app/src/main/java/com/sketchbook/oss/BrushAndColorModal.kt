@@ -25,7 +25,10 @@ import kotlin.random.Random
 
 class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
 
-    val brushSets: MutableList<SketchBrushSet> = DefaultBrushCatalog.createDefaultSets()
+    val brushSets: MutableList<SketchBrushSet> = DefaultBrushCatalog.createDefaultSets().apply{
+        addAll(ScoreLibrary.sets())
+        ScoreShelf.load(hostView.context)?.let{add(it)}
+    }
     var selectedSetIndex: Int = 0
     var selectedBrushIndex: Int = 14 // "Duplicate" in Basic set by default
     private val brushColor=ColorStudioState()
@@ -74,6 +77,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
     }
     private val portraits=BrushPortraits()
     private val motionIcons=mutableMapOf<Int,Bitmap>()
+    private val scoreIcons=android.util.LruCache<String,Bitmap>(60)
 
 
     var brushTopTab: BrushModalTopTab = BrushModalTopTab.LIBRARY_GRID
@@ -209,21 +213,21 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val topTabH = 132f * sy
 
         // 1. Top 2 Sub-Menu Tabs (Brush Library Grid vs Brush Settings Sliders)
-        val midX = left + panelW * 0.5f
-        val leftTabRect = RectF(left, top, midX, top + topTabH)
-        val rightTabRect = RectF(midX, top, right, top + topTabH)
-
-        fillPaint.color = if (brushTopTab == BrushModalTopTab.LIBRARY_GRID) Color.rgb(20, 120, 216) else Color.rgb(142, 142, 142)
-        canvas.drawRect(leftTabRect, fillPaint)
-
-        fillPaint.color = if (brushTopTab == BrushModalTopTab.SETTINGS_SLIDERS) Color.rgb(20, 120, 216) else Color.rgb(142, 142, 142)
-        canvas.drawRect(rightTabRect, fillPaint)
-
-        drawLibraryTabIcon(canvas, leftTabRect.centerX(), leftTabRect.centerY(), 58f * sx)
-        drawSlidersTabIcon(canvas, rightTabRect.centerX(), rightTabRect.centerY(), 58f * sx)
-
-        hits.add(ModalHit("TAB_BRUSH_LIBRARY", leftTabRect))
-        hits.add(ModalHit("TAB_BRUSH_SETTINGS", rightTabRect))
+        val tabs=listOf("Library","Settings","‹ / ›  Code")
+        val saved=Paint(textPaint)
+        textPaint.textSize=34f*sx
+        textPaint.textAlign=Paint.Align.CENTER
+        textPaint.typeface=Typeface.create("sans-serif-medium",Typeface.NORMAL)
+        for(i in tabs.indices){
+            val r=RectF(left+i*panelW/3,top,left+(i+1)*panelW/3,top+topTabH)
+            val selected=brushTopTab.ordinal==i
+            fillPaint.color=if(selected)0xff136ecd.toInt() else 0xff2a3039.toInt()
+            canvas.drawRect(r,fillPaint)
+            textPaint.color=if(i==2)0xff83c4ff.toInt() else Color.WHITE
+            canvas.drawText(tabs[i],r.centerX(),r.centerY()-(textPaint.ascent()+textPaint.descent())/2,textPaint)
+            hits.add(ModalHit(listOf("TAB_BRUSH_LIBRARY","TAB_BRUSH_SETTINGS","INK_CODE")[i],r))
+        }
+        textPaint.set(saved)
 
         // 2. Pinned Live Contained Brush Stroke Preview Area (y = top+132 .. top+298)
         val prevTop = top + topTabH
@@ -333,7 +337,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             colorState.currentColor
         }
 
-        if ((brush.modMode=="time_animated" || brush.modMode=="vm_anim") && MotionPrograms.lookup(brush.modParams["code"]?:"")>=0){
+        if ((brush.modMode=="time_animated" || brush.modMode=="vm_anim") && (Scores.isInk(brush.modParams["code"]) || MotionPrograms.lookup(brush.modParams["code"]?:"")>=0)){
             sampleMotion(canvas,rect,brush,drawColor,false)
             hostView.postInvalidateOnAnimation()
             canvas.restore();return
@@ -932,7 +936,7 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
         val topTabH = 132f * sy
 
         // 1. Top 3 Tabs (Color Wheel | Swatch Grid | Image Reference Picker)
-        val tabs=if(editingPaper)2 else 3
+        val tabs=3
         val tabW = panelW / tabs
         for (i in 0 until tabs) {
             val tLeft = left + i * tabW
@@ -943,9 +947,13 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
             when (i) {
                 0 -> SketchIcons.drawTopIcon6ColorWheel(canvas, tRect.centerX(), tRect.centerY(), topTabH * 0.95f)
                 1 -> SketchIcons.drawTopIcon4Grid(canvas, tRect.centerX(), tRect.centerY(), topTabH * 0.95f, Color.rgb(225, 225, 225))
-                2 -> SketchIcons.drawPictureSaveIcon(canvas, tRect.centerX(), tRect.centerY(), 54f * sx, isCopy = false, color = Color.rgb(225, 225, 225), bgMask = Color.rgb(142, 142, 142))
+                2 -> if(editingPaper){
+                    val p=Paint(1).apply{color=0xffa9deff.toInt();textAlign=Paint.Align.CENTER;textSize=33f*sx}
+                    p.color=Color.WHITE
+                    canvas.drawText("Shader",tRect.centerX(),tRect.centerY()+12f*sx,p)
+                }else SketchIcons.drawPictureSaveIcon(canvas, tRect.centerX(), tRect.centerY(), 54f * sx, isCopy = false, color = Color.rgb(225, 225, 225), bgMask = Color.rgb(142, 142, 142))
             }
-            hits.add(ModalHit("COLOR_TOP_TAB", tRect, i))
+            hits.add(ModalHit(if(editingPaper && i==2)"INK_FIELD" else "COLOR_TOP_TAB", tRect, i))
         }
 
         // Dark #343434 Body
@@ -1497,6 +1505,8 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
                     hostView.popupState = TopPopupState.NONE
                 }
             }
+            "INK_CODE" -> ScoreEditor(hostView,false).show()
+            "INK_FIELD" -> {syncPaper();ScoreEditor(hostView,true).show()}
             "TAB_BRUSH_LIBRARY" -> {
                 brushTopTab = BrushModalTopTab.LIBRARY_GRID
                 subOverlay = BrushSubOverlay.NONE
@@ -2073,6 +2083,20 @@ class BrushAndColorModal(private val hostView: SketchWorkspaceView) {
      */
     
     private fun drawBespokeModBrushIcon(c: Canvas, box: RectF, brush: SketchBrushItem, sx: Float): Boolean {
+        if(Scores.isInk(brush.modParams["code"])){
+            val code=brush.modParams.getValue("code")
+            val bmp=scoreIcons.get(code)?:Bitmap.createBitmap(136,136,Bitmap.Config.ARGB_8888).also{
+                val cv=Canvas(it)
+                val rect=RectF(0f,0f,136f,136f)
+                cv.drawRoundRect(rect,18f,18f,Paint(3).apply{
+                    shader=LinearGradient(0f,0f,136f,136f,0xff28394c.toInt(),0xff0d121a.toInt(),Shader.TileMode.CLAMP)
+                })
+                sampleMotion(cv,rect,brush,0xffb5e0ff.toInt(),true)
+                scoreIcons.put(code,it)
+            }
+            portraits.blit(c,box,bmp)
+            return true
+        }
         if(brush.modParams["icon"]=="studio"){
             val id=MotionPrograms.lookup(brush.modParams["code"]?:"")
             val b=motionIcons.getOrPut(id){

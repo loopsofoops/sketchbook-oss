@@ -316,7 +316,7 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
             Card("Duplicate","duplicate"){
                 check(doc.canAdd(l.passes.size) && book.layers.size<128){"Layer memory limit"}
                 val clone=l.copy(name=l.name.take(89)+" copy",locked=false,passes=l.passes.mapTo(ArrayList()){pass->
-                    Pass(pass.pixels?.copy(Bitmap.Config.ARGB_8888,true),pass.tracks.mapTo(ArrayList()){it.deepCopy()},pass.op)})
+                    Pass(pass.pixels?.copy(Bitmap.Config.ARGB_8888,true),pass.tracks.mapTo(ArrayList()){it.deepCopy()},pass.op).inherit(pass)})
                 change("duplicate"){book.layers.add(at+1,clone);doc.select(at+1)}
             },
             Card("Clear","clear",enabled=unlocked){ask("Clear this layer?"){d.clearLayer()}},
@@ -368,7 +368,7 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
     private fun merge(){
         val at=book.index;val top=doc.active;val bottom=book.layers[at-1]
         if(top.blend==0 && bottom.blend==0 && top.opacity==100 && bottom.opacity==100 &&
-            !top.clipped && !bottom.clipped && top.passes.none{it.op!=0 || it.tracks.any{st->st.isErase}}){
+            !top.clipped && !bottom.clipped && top.passes.none{it.warps.isNotEmpty() || it.op!=0 || it.tracks.any{st->st.isErase}}){
             change("merge"){bottom.passes.addAll(top.passes);bottom.lettering=null;bottom.kind="Paint";book.layers.removeAt(at);doc.select(at-1)}
         }else ask("Merge as pixels at the current frame?"){
             val b=blank()
@@ -435,6 +435,7 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
         var sliding=false
         fun edit(op:()->Unit){if(!sliding){change("paper",op);sliding=true}else{op();host.session.changed()}}
         p.row("Paper color",swatch=if(paper.custom)paper.color else host.modEngine.resolveUiPalette().paperTint){host.brushAndColorModal.paperMenu()}
+        p.row("Live shader",if(paper.score.isEmpty())"Create" else "Edit",code="star"){ScoreEditor(host,true).show()}
         p.row("Transparent background",code="alpha",on=!paper.visible){change("paper"){paper.visible=!paper.visible}}
         p.grid(listOf("Solid","Linear","Radial").mapIndexed{i,n->Card(n,listOf("box","line","circle")[i],paper.gradient==i){
             change("gradient"){paper.gradient=i;paper.visible=true};background()
@@ -464,6 +465,11 @@ internal class StudioPanels(private val host:SketchWorkspaceView){
     private fun flip(l:ArtLayer,x:Boolean){
         if(!doc.canAdd(l.passes.size)){host.showBanner("Layer memory limit");return}
         val m=Matrix().apply{setScale(if(x)-1f else 1f,if(x)1f else -1f,doc.width/2f,doc.height/2f)}
+        if(l.passes.any{it.cut!=null || it.warps.isNotEmpty()}){
+            check(l.passes.last().warps.size<32)
+            change("mirror"){l.passes.last().warps+=LiveWarp(null,m,emptyList());l.lettering=null;l.kind="Paint"}
+            return
+        }
         val result=l.passes.map{p->
             val b=blank();Canvas(b).drawBitmap(p.pixels!!,m,null)
             val tracks=p.tracks.mapTo(ArrayList()){st->

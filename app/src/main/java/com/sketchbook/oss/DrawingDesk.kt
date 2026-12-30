@@ -93,7 +93,7 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
             for(b in modal.brushSets.flatMap{it.brushes})root.put(b.id,org.json.JSONArray(listOf(
                 b.size,b.opacity,b.spacing,b.roundness,b.rotation,b.hardness,b.grainStrength,b.sizeJitter,b.opacityJitter,b.scatterJitter,
                 b.sizeLightPressure,b.sizeHeavyPressure,b.opacityLightPressure,b.opacityHeavyPressure,b.brushType.ordinal,
-                b.modParams["speed"],b.modParams["wave"],b.modParams["reach"],b.modParams["branches"],b.modParams["lobes"],JSONObject(b.modParams.filterKeys{it.startsWith("fx.")}))))
+                b.modParams["speed"],b.modParams["wave"],b.modParams["reach"],b.modParams["branches"],b.modParams["lobes"],JSONObject(b.modParams.filterKeys{it.startsWith("fx.")}),b.modParams["code"]?.takeIf{Scores.isInk(it)})))
             val edit=prefs.edit().putString("settings",root.toString()).putString("tool",brush.id).putString("last",lastBrush)
             if(!modal.editingPaper)edit.putInt("color",color.currentColor).putInt("old",color.previousColor)
             edit.apply()
@@ -110,6 +110,8 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
                 b.rotation=a.getDouble(4).toFloat();b.hardness=v(5);b.grainStrength=v(6);b.sizeJitter=v(7);b.opacityJitter=v(8);b.scatterJitter=v(9)
                 b.sizeLightPressure=v(10);b.sizeHeavyPressure=v(11);b.opacityLightPressure=v(12);b.opacityHeavyPressure=v(13)
                 b.brushType=SketchBrushType.values()[a.getInt(14)]
+                if(Scores.isInk(b.defParams["code"]) && Scores.valid(a.optString(21,"")))
+                    b.modParams=b.modParams+("code" to a.getString(21))
                 a.optJSONObject(20)?.let{obj->for(i in MotionControls.specs.indices){
                     val name="fx.$i"
                     if(obj.has(name))b.modParams=b.modParams+(name to obj.getString(name))
@@ -161,7 +163,7 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
         }
     }
     private fun barName()=when{
-        moving!=null->"Transform"
+        moving!=null->if(pullMode)"Morph  ·  ${pulls.size}" else "Transform"
         selecting!=0->listOf("","Rectangle","Ellipse","Lasso","Wand")[selecting]
         studio.tool==9->listOf("Solid fill","Linear fill","Radial fill","Sweep fill")[fillKind]
         studio.tool==8->"Place text"
@@ -188,7 +190,7 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
                 ink.color=graphite;c.drawRect(130f,146f,950f,268f,ink)
                 Marks.draw(c,"close",197f,207f,55f,white)
                 drawText(c,caption,450f,207f,37f,white)
-                Marks.draw(c,if(moving!=null)"flip" else "adjust",694f,207f,57f,blue)
+                Marks.draw(c,"adjust",694f,207f,57f,blue)
                 Marks.draw(c,if(moving==null && selection!=null)"move" else "check",854f,207f,58f,white);c.restore()
             }
             if(lapse.running){ink.color=0xffef4141.toInt();c.drawCircle(61f,195f,18f,ink)}
@@ -291,7 +293,7 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
     }
     private fun configure(){
         when{
-            moving!=null->{matrix.postScale(-1f,1f,bounds.centerX(),bounds.centerY());updatePreview()}
+            moving!=null->transformOptions()
             selecting>0->selections()
             studio.tool==9->fills()
             studio.tool>0->styles()
@@ -540,7 +542,15 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
     }
     fun clearLayer(){
         if(!allow())return
-        if(selection==null)replacePixels(blank()) else{
+        if(selection==null)replacePixels(blank()) else if(doc.active.animated() || doc.active.passes.any{it.warps.isNotEmpty()}){
+            if(!doc.canAdd() || doc.book.layers.sumOf{it.passes.size}>=1024){h.showBanner("Clear needs room for a mask");return}
+            val b=blank()
+            Canvas(b).drawPath(checkNotNull(selection),Paint(1).apply{color=Color.BLACK})
+            studio.change("clear selection"){
+                doc.active.passes.add(Pass(b,op=2))
+                doc.select(doc.book.index)
+            }
+        }else{
             val b=layerImage();Canvas(b).drawPath(selection!!,Paint().apply{xfermode=PorterDuffXfermode(PorterDuff.Mode.CLEAR)})
             replacePixels(b)
         }
@@ -617,19 +627,18 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
     // restore exact outside pixels after each batched event while a mask is active.
     private var outside:Bitmap?=null
     private var protectedArea:Path?=null
-    private var temporalStart=-1
     private var drawing=false
     fun prepareStroke(animated:Boolean):Boolean{
         if(doc.active.lettering!=null){h.showBanner("Text layer • rasterize or add a paint layer");return false}
-        if(selection!=null && animated && !doc.canAdd()){h.showBanner("Selection needs an additional pass");return false}
+        if(selection!=null && animated && selection!==doc.pass.cut && !doc.canAdd()){h.showBanner("Selection needs an additional pass");return false}
         return true
     }
-    fun beginStroke(){
+    fun beginStroke(animated:Boolean=false){
         drawing=true
+        if(animated)return
         val path=selection?:return
         protectedArea=page().apply{op(path,Path.Op.DIFFERENCE)}
         outside=doc.ensureCanvasBitmap().copy(Bitmap.Config.ARGB_8888,false)
-        temporalStart=doc.temporalStrokes.size
     }
     fun clipEvent(){
         val original=outside?:return
@@ -641,60 +650,73 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
     fun finishStroke(){
         if(!drawing)return
         drawing=false
-        if(temporalStart>=0 && temporalStart<doc.temporalStrokes.size && selection!=null){
-            val tracks=doc.temporalStrokes.subList(temporalStart,doc.temporalStrokes.size)
-            val erase=tracks.first().isErase
-            val paintTracks=tracks.map{it.copy(isErase=false)}
-            val layer=blank();val c=Canvas(layer);c.clipPath(selection!!)
-            vm.motion.render(c,null,paintTracks,doc.canvasBitmap,h.now())
-            tracks.clear()
-            doc.active.passes.add(Pass(layer,op=if(erase)2 else if(doc.active.preserve)1 else 0))
-            doc.select(doc.book.index)
-            h.showBanner("Selected motion stamped at current frame")
-        }else clipEvent()
-        temporalStart=-1;outside=null;protectedArea=null
+        clipEvent()
+        outside=null;protectedArea=null
         h.session.changed();lapse.capture()
     }
-    private var moving:Bitmap?=null
-    private var fixed:Bitmap?=null
-    private var transformLayer:ArtLayer?=null
+    private var moving:ArtLayer?=null
     private val matrix=Matrix()
     private val bounds=RectF()
+    private var pullMode=false
+    private var reach=24
+    private val pulls=ArrayList<Pull>()
+    private var pendingPull:Pull?=null
+    private var lift:Path?=null
     fun transform(){
         if(!allow() || moving!=null)return
-        if(doc.active.animated() || doc.active.lettering!=null){
-            val p=Palette(h,"Transform as pixels","Applying the transform bakes the current frame. Undo restores the original.")
+        if(doc.pass.warps.size>=32){h.showBanner("Transform stack full on this pass");return}
+        if((selection!=null || doc.active.passes.any{it.warps.isNotEmpty()}) && doc.active.buffers==null && !doc.canAdd(2)){
+            h.showBanner("Selection needs room for two temporary images");return
+        }
+        if(doc.active.lettering!=null){
+            val p=Palette(h,"Transform lettering","Applying keeps the image but ends text editing.")
             p.button("Cancel",false){};p.button("Continue"){startTransform()};p.show()
         }else startTransform()
     }
     private fun startTransform(){
         h.stopAgents();studio.open=false;selecting=0;studio.tool=0
-        val src=layerImage()
-        moving=selectedImage(src)
-        val path=selection
-        if(path!=null){
-            path.computeBounds(bounds,true)
-            Canvas(src).drawPath(path,Paint().apply{xfermode=PorterDuffXfermode(PorterDuff.Mode.CLEAR)})
-            fixed=src
-        }else bounds.set(0f,0f,w,height)
-        transformLayer=doc.active
-        matrix.reset();updatePreview()
-        h.showBanner("Drag to move • pinch to scale and rotate")
+        lift=selection?.let{Path(it)}
+        if(lift!=null)lift!!.computeBounds(bounds,true) else bounds.set(0f,0f,w,height)
+        moving=doc.active
+        matrix.reset();pullMode=false;pulls.clear();pendingPull=null
+        updatePreview()
+        h.showBanner("Drag or pinch  •  Tap sliders to morph")
+    }
+    private fun transformOptions(){
+        val p=Palette(h,"Live transform","Move first, then pull details. The checkmark commits one undo step.")
+        p.grid(listOf(
+            Card("Move","move",!pullMode,pulls.isEmpty()){pullMode=false},
+            Card("Morph","predict",pullMode){
+                if(doc.active.buffers==null && !doc.canAdd(2))h.showBanner("Morph needs room for two temporary images")
+                else{pullMode=true;h.showBanner("Drag the artwork to bend it")}
+            },
+            Card("Mirror","flip",false,pulls.isEmpty()){matrix.postScale(-1f,1f,bounds.centerX(),bounds.centerY());updatePreview()}
+        ))
+        p.slider("Pull radius",reach,4,100,"%"){reach=it}
+        if(pulls.isNotEmpty())p.row("Undo last pull",pulls.size.toString(),"undo"){pulls.removeAt(pulls.lastIndex);updatePreview()}
+        p.row("Reset transform",code="back"){pulls.clear();matrix.reset();pullMode=false;updatePreview()}
+        p.button("Done"){};p.show()
     }
     private fun updatePreview(){
-        val b=moving?:return
-        transformLayer?.preview=LayerPreview(fixed,b,Matrix(matrix))
+        val layer=moving?:return
+        layer.draft=LiveWarp(lift,Matrix(matrix),pulls+listOfNotNull(pendingPull))
         h.invalidate()
     }
     fun cancelTransform(){
-        transformLayer?.preview=null;transformLayer=null;moving=null;fixed=null;matrix.reset();touchMode="";h.invalidate()
+        moving?.let{l->l.draft=null;if(l.passes.none{it.warps.isNotEmpty()})l.buffers=null}
+        moving=null;lift=null;pulls.clear();pendingPull=null;matrix.reset();touchMode="";h.invalidate()
     }
     private fun applyTransform(){
-        if(transformLayer!==doc.active){cancelTransform();return}
-        val b=blank()
-        transformLayer?.preview?.draw(Canvas(b))
-        selection?.transform(matrix)
-        cancelTransform();replacePixels(b)
+        if(moving!==doc.active || !editable()){cancelTransform();return}
+        val warp=moving?.draft?:return
+        if(matrix.isIdentity && warp.pins.isEmpty()){cancelTransform();return}
+        if(warp.pins.isEmpty())selection=lift?.let{Path(it).apply{transform(matrix)}} else selection=null
+        moving?.draft=null;moving=null
+        studio.change("live transform"){
+            doc.pass.warps+=warp
+            doc.active.lettering=null;doc.active.kind="Paint"
+        }
+        cancelTransform()
     }
     private var touchMode=""
     private var anchor=PointF()
@@ -715,7 +737,7 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
             if(e.y<bar)return false
             anchor=point;probe=point
             touchMode=when{
-                moving!=null->"move"
+                moving!=null->if(pullMode)"pull" else "move"
                 selecting!=0->"select"
                 guide!=0->guideHandle(point).ifEmpty{return false}
                 else->return false
@@ -724,9 +746,21 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
             baseMatrix.set(matrix);origin=fingers(e)
         }
         if(touchMode=="")return false
-        if(action==MotionEvent.ACTION_CANCEL){touchMode="";draftEnd=null;h.invalidate();return true}
+        if(action==MotionEvent.ACTION_CANCEL){pendingPull=null;updatePreview();touchMode="";draftEnd=null;h.invalidate();return true}
         probe=point
         when(touchMode){
+            "pull"->{
+                if(pulls.size>=32){h.showBanner("Apply this set of pulls first");touchMode="";return true}
+                val r=max(max(w,height)/32f,min(w,height)*reach*.01f)
+                val dx=point.x-anchor.x;val dy=point.y-anchor.y
+                val factor=min(1f,r*.58f/max(.001f,hypot(dx,dy)))
+                pendingPull=Pull(anchor.x,anchor.y,dx*factor,dy*factor,r)
+                if(action==MotionEvent.ACTION_UP){
+                    if(hypot(dx,dy)>.1f)pulls.add(checkNotNull(pendingPull))
+                    pendingPull=null
+                }
+                updatePreview()
+            }
             "move"->when(action){
                 MotionEvent.ACTION_POINTER_DOWN->{baseMatrix.set(matrix);origin=fingers(e)}
                 MotionEvent.ACTION_POINTER_UP->{baseMatrix.set(matrix);touchMode="wait"}
@@ -870,7 +904,10 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
             pen.pathEffect=DashPathEffect(floatArrayOf(9*unit,9*unit),0f);pen.color=white;c.drawPath(path,pen);pen.pathEffect=null
         }
         if(touchMode=="select")ants(contour)
-        if(moving!=null){val path=Path(selection?:page());path.transform(matrix);ants(path)}
+        if(moving!=null){
+            if(pulls.isEmpty() && pendingPull==null){val path=Path(selection?:page());path.transform(matrix);ants(path)}
+            pendingPull?.let{pin->pen.color=blue;pen.strokeWidth=2f/h.pixelsPerUnit();c.drawCircle(pin.x,pin.y,pin.radius,pen)}
+        }
         else selection?.let{ants(it)}
         if(studio.tool==9 && draftEnd!=null){
             val b=draftEnd!!;pen.color=blue;c.drawLine(draftStart.x,draftStart.y,b.x,b.y,pen)
@@ -965,11 +1002,5 @@ internal class DrawingDesk(val h:SketchWorkspaceView){
                 c.restoreToCount(save);studio.invalidateThumbs();h.session.changed();lapse.capture()
             }else h.showBanner("Check alpha lock and available memory")
         }
-    }
-}
-internal class LayerPreview(val fixed:Bitmap?,val lifted:Bitmap,val transform:Matrix){
-    fun draw(c:Canvas){
-        fixed?.let{c.drawBitmap(it,0f,0f,null)}
-        c.drawBitmap(lifted,transform,Paint(Paint.FILTER_BITMAP_FLAG))
     }
 }

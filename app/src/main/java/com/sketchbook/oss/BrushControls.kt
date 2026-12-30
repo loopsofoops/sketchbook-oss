@@ -18,7 +18,8 @@ internal fun SketchBrushItem.controls():Map<String,List<Dial>>{
         val d=mutableListOf(param("Motion speed","speed",3.8f,.1f,12f,"×"))
         if(modMode=="time_animated")d.add(param("Wave amplitude","wave",14f,0f,120f," px"))
         sections["Animation"]=d
-        MotionControls.add(this,sections)
+        if(Scores.isInk(modParams["code"]))sections["Shape controls"]=Scores.knobs(this)
+        else MotionControls.add(this,sections)
     }else if(modMode=="procedural_web")sections["Web"]=listOf(
         param("Connection radius","reach",135f,10f,400f," px"),param("Branches","branches",3f,1f,8f))
     else if(modMode=="custom_harmonic_nib")sections["Petals"]=listOf(
