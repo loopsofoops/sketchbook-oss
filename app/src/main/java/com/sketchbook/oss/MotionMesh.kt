@@ -13,7 +13,7 @@ import kotlin.math.*
  */
 @TargetApi(34)
 internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
-    private class Chunk(val mesh:Mesh,val bounds:RectF,val count:Int,val revision:Int,val cost:Int,
+    private class Chunk(val mesh:Mesh,val bounds:RectF,val count:Int,val range:MotionRange?,val cost:Int,
         val group:Array<TemporalAnimatedStroke>?=null,val versions:IntArray?=null){
         fun valid(list:List<TemporalAnimatedStroke>,at:Int,n:Int):Boolean {
             val old=group ?: return false
@@ -37,7 +37,16 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
     fun clear(){cache.clear();bytes=0}
 
     private var budget=0L
-    fun begin(){submitted=0;rebuilt=0;fallback=0;batches=0;budget=0L}
+    // Symmetry copies share material, so compare by identity only.
+    private val growing=java.util.IdentityHashMap<TemporalAnimatedStroke,Boolean>(12)
+    fun begin(active:TemporalAnimatedStroke?=null,parallel:List<TemporalAnimatedStroke> = emptyList()){
+        if(growing.isNotEmpty())growing.clear()
+        if(active!=null){
+            growing[active]=true
+            for(i in parallel.indices)growing[parallel[i]]=true
+        }
+        submitted=0;rebuilt=0;fallback=0;batches=0;budget=0L
+    }
     private fun inView(b:MotionNodes.Block,mode:Int,extra:Float):Boolean{
         val r=when(mode){0->b.discs;2->b.gears;else->return b.visible(clip,extra)}
         return r.left-extra<=clip.right && r.right+extra>=clip.left && r.top-extra<=clip.bottom && r.bottom+extra>=clip.top
@@ -94,7 +103,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                 val blocks=s.nodes.blocks
                 // Batch only adjacent, compatible one-block strokes in painter order.
                 // Ribbons use the previous dab and must never bridge two strokes.
-                if(mode!=1 && blocks.size==1 && scale<=8f && blocks[0].visible(clip,extra)){
+                if(mode!=1 && blocks.size==1 && scale<=8f && (growing.isEmpty() || !growing.containsKey(s)) && blocks[0].visible(clip,extra)){
                     var stop=n+1
                     var total=s.nodes.size
                     val cap=min(1024,16000/parts[mode])
@@ -105,7 +114,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                            other.motionProfile!=null || other.isErase!=s.isErase || other.color!=s.color ||
                            other.speed!=s.speed || other.waveAmp!=s.waveAmp || other.hueShift!=s.hueShift ||
                            budget+(total+length-s.nodes.size)*perDab>36L*1024*1024 ||
-                           !inView(other.nodes.blocks[0],mode,extra))break
+                           (growing.isNotEmpty() && growing.containsKey(other)) || !inView(other.nodes.blocks[0],mode,extra))break
                         total+=length;stop++
                     }
                     if(stop>n+1){
@@ -133,7 +142,7 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
                     for(j in start until end) if(inView(blocks[j],mode,extra)){ visible=true;break }
                     if(visible){
                         var entry=cache[key]
-                        if(entry==null || entry.group!=null || entry.count!=count || entry.revision!=blocks[end-1].revision){
+                        if(entry==null || entry.group!=null || entry.count!=count || entry.range?.matches(s,start,end)!=true){
                             entry=build(s,start,end,spec,count)
                             store(key,entry);rebuilt+=count
                         }
@@ -200,7 +209,8 @@ internal class MotionMesh(private val vm:BrushShaderVM=BrushShaderVM()) {
         val mesh=Mesh(spec,Mesh.TRIANGLES,verts,idx,indices,bounds)
         mesh.setFloatUniform("hsl",Color.red(s.color)/255f,Color.green(s.color)/255f,Color.blue(s.color)/255f)
         if(s.kernel==0)mesh.setFloatUniform("glow",s.speed,s.waveAmp,s.hueShift)
-        return Chunk(mesh,bounds,count,if(group==null)blocks[end-1].revision else 0,quads*(stride*4+12),group,
+        return Chunk(mesh,bounds,count,if(group==null)MotionRange(s,start,end) else null,
+            quads*(stride*4+12),group,
             group?.let{g->IntArray(g.size){g[it].nodes.blocks[0].revision}})
     }
 

@@ -272,6 +272,57 @@ internal object DiagnosticsTests {
             }
             times.sort()
             RunLog.event("TEST zoomed out 1080x2408 scale=0.72 nodes=3072 offscreenCpuAndPresentUs median=${times[12]} p95=${times[22]} max=${times.last()}")
+
+            // Deep checks only. Hold time and camera fixed, then compare every RGBA byte
+            // between one ordered batch and the same artwork with a live symmetry pair.
+            for(mode in intArrayOf(0,2)){
+                val scene=List(4){sample(MotionSet.codes[mode],12)}
+                val active=scene[2]
+                val mirror=scene[3]
+                val scale=if(mode==2)2.57f else 3.58f
+                fun capture(split:Boolean):ByteArray{
+                    mesh.begin(if(split)active else null,listOf(mirror))
+                    val c=node.beginRecording()
+                    try{
+                        c.drawColor(Color.TRANSPARENT,PorterDuff.Mode.CLEAR)
+                        c.translate(w*.5f,h*.5f)
+                        c.rotate(if(mode==2)85f else 90f)
+                        c.scale(scale,scale)
+                        c.translate(-96f,-96f)
+                        mesh.render(c,scene,empty,.35f,scale,true)
+                    }finally{node.endRecording()}
+                    check(mesh.fallback==0 && mesh.submitted==scene.sumOf{it.nodes.size})
+                    check(mesh.batches==(if(split)3 else 1))
+                    val flags=renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+                    check(flags and HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND==0)
+                    var image=reader.acquireLatestImage()
+                    for(retry in 1..25){
+                        if(image!=null)break
+                        Thread.sleep(2)
+                        image=reader.acquireLatestImage()
+                    }
+                    return checkNotNull(image).use{img->
+                        val plane=img.planes.first()
+                        check(plane.pixelStride==4)
+                        val data=ByteArray(w*h*4)
+                        val buf=plane.buffer
+                        for(y in 0 until h){
+                            buf.position(y*plane.rowStride)
+                            buf.get(data,y*w*4,w*4)
+                        }
+                        check(data.any{it.toInt()!=0})
+                        data
+                    }
+                }
+                val grouped=capture(false)
+                check(grouped.contentEquals(capture(true))){"Split RGBA mismatch kernel=$mode"}
+                active.nodes.add(active.nodes[0].copy(x=140f,y=115f,dabIndex=12))
+                val edited=capture(true)
+                check(mesh.rebuilt==13){"Rebuilt ${mesh.rebuilt} dabs instead of 13"}
+                check(!grouped.contentEquals(edited))
+                check(edited.contentEquals(capture(false))){"Edited RGBA mismatch kernel=$mode"}
+                RunLog.event("TEST motion RGBA kernel=$mode scale=$scale active rebuild=13/49")
+            }
         } finally{
             renderer.destroy();reader.close();node.discardDisplayList();mesh.clear();empty.recycle()
         }

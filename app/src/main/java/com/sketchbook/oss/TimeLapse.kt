@@ -75,18 +75,15 @@ internal class TimeLapse(private val h:SketchWorkspaceView){
             val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true}
             BitmapFactory.decodeFile(frames.first().path,bounds)
             val w=bounds.outWidth;val ht=bounds.outHeight
-            var idx=-1;var image:Bitmap?=null
-            try{
-                ProjectStorageManager.movie(ctx,"TimeLapse-"+System.currentTimeMillis(),w,ht,
-                    max(.5f,frames.size.toFloat()/fps),false,progress){target,time->
-                    val i=(time*fps+.0001f).toInt().coerceIn(frames.indices)
-                    if(i!=idx){image?.recycle();image=checkNotNull(BitmapFactory.decodeFile(frames[i].path));idx=i}
-                    val src=checkNotNull(image)
+            ProjectStorageManager.movie(ctx,"TimeLapse-"+System.currentTimeMillis(),w,ht,
+                max(.5f,frames.size.toFloat()/fps),false,progress,sourceRate=fps,sourceCount=frames.size){target,_,i->
+                val src=checkNotNull(BitmapFactory.decodeFile(frames[i].path))
+                try{
                     val scale=min(target.width.toFloat()/src.width,target.height.toFloat()/src.height)
                     val dx=(target.width-src.width*scale)/2;val dy=(target.height-src.height*scale)/2
                     Canvas(target).drawBitmap(src,null,RectF(dx,dy,target.width-dx,target.height-dy),Paint(3))
-                }
-            }finally{image?.recycle()}
+                }finally{src.recycle()}
+            }
         }){result->h.showBanner(result.getOrElse{it.message?:"Time-lapse export failed"})}
     }
 }

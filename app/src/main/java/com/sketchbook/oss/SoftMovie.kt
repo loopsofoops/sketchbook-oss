@@ -40,6 +40,7 @@ internal object SoftMovie {
             val info=MediaCodec.BufferInfo()
             val name=if(web)"VP8" else "OpenH264"
             RunLog.event("software $name ${w}x$h fps=60 frames=$count")
+            var sample=ByteBuffer.allocateDirect(0)
             repeat(count){i->
                 paint(b,i)
                 val p=checkNotNull(put(id,b,i)){"$name stopped on frame ${i+1}"}
@@ -51,7 +52,9 @@ internal object SoftMovie {
                     m.start()
                 }
                 info.set(0,p.size-at,i*1000000L/60,if(p[0].toInt()==1)MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
-                val sample=ByteBuffer.allocateDirect(p.size-at)
+                // The muxer consumes the bytes synchronously. Grow only on a new peak.
+                if(sample.capacity()<p.size-at)sample=ByteBuffer.allocateDirect(p.size-at)
+                sample.clear()
                 sample.put(p,at,p.size-at);sample.flip()
                 m.writeSampleData(track,sample,info)
                 if(i%4==0 || i+1==count)progress((i+1f)/count,"$name • $w × $h • ${i+1}/$count")

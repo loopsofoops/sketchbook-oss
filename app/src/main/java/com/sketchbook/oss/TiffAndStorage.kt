@@ -312,7 +312,9 @@ object ProjectStorageManager {
     /** Baseline AVC, no B frames, monotone timestamps from EGL and a complete EOS drain.
      * If the first codec fails the decode check, use another encoder before publishing. */
     internal fun movie(ctx:Context,name:String,sourceW:Int,sourceH:Int,seconds:Float,verifyOnly:Boolean,
-                       progress:(Float,String)->Unit,render:(Bitmap,Float)->Unit):String{
+                       progress:(Float,String)->Unit,sourceRate:Int=0,sourceCount:Int=0,
+                       clearsTarget:Boolean=false,render:(Bitmap,Float,Int)->Unit):String{
+        val movieStart=System.nanoTime()
         val tmp=File.createTempFile("checked-", ".mp4",ctx.cacheDir)
         var err:Throwable?=null
         try{
@@ -323,16 +325,20 @@ object ProjectStorageManager {
                 val samples=linkedMapOf<Long,IntArray>()
                 val rate=try{
                     tmp.delete()
-                    fun frame(b:Bitmap,i:Int,fps:Int,count:Int){
-                        b.eraseColor(Color.WHITE)
-                        render(b,i.toFloat()/fps)
-                        if(i==0 || i==count-1 || i==fps+1 || i%max(fps/2,count/20)==0){
-                            samples[i*1000000L/fps]=VideoTarget.signature(b)
-                        }
+                    fun paint(b:Bitmap,i:Int,fps:Int,source:Int){
+                        if(!clearsTarget)b.eraseColor(Color.WHITE)
+                        render(b,i.toFloat()/fps,source)
+                    }
+                    fun sample(b:Bitmap,i:Int,fps:Int,count:Int,plan:MovieFrames){
+                        if(plan.sample(i,count))samples[i*1000000L/fps]=VideoTarget.signature(b)
                     }
                     val rateUsed=if(attempt==1){
                         val n=max(1,(seconds*60).roundToInt())
-                        SoftMovie.encode(tmp,false,w,h,n,progress){b,i->frame(b,i,60,n)}
+                        val plan=MovieFrames(60,sourceRate,sourceCount)
+                        SoftMovie.encode(tmp,false,w,h,n,progress){b,i->
+                            if(plan.changed(i))paint(b,i,60,plan.source(i))
+                            sample(b,i,60,n,plan)
+                        }
                         60
                     }else{
                         val started=VideoTarget.start(false,w,h,attempt)
@@ -380,16 +386,28 @@ object ProjectStorageManager {
                                     }
                                 }
                             }
-                            repeat(count){i->
-                                drain(false)
-                                frame(b,i,fps,count)
-                                renderer.uploadTexture(b);renderer.beginGpuFrame()
-                                check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Video texture failed"}
-                                renderer.endGpuFrame(i*1000000000L/fps)
-                                drain(false)
-                                if(i%5==0)progress((i+1f)/count,"H.264 • $w × $h • ${i+1}/$count")
-                            }
+                            val plan=MovieFrames(fps,sourceRate,sourceCount)
+                            var uploads=0
+                            val encodeStart=System.nanoTime()
+                            val waitNs=plan.pump(count,
+                                { i,source -> paint(b,i,fps,source) },
+                                { i,changed ->
+                                    drain(false)
+                                    sample(b,i,fps,count,plan)
+                                    if(changed){
+                                        renderer.uploadTexture(b)
+                                        uploads++
+                                    }
+                                },
+                                { i ->
+                                    renderer.beginGpuFrame()
+                                    check(GLES20.glGetError()==GLES20.GL_NO_ERROR){"Video texture failed"}
+                                    renderer.endGpuFrame(i*1000000000L/fps)
+                                    drain(false)
+                                    if(i%5==0 || i+1==count)progress((i+1f)/count,"H.264 • $w × $h • ${i+1}/$count")
+                                })
                             drain(true)
+                            RunLog.event("AVC frames=$count uploads=$uploads waitMs=${waitNs/1000000} encodeMs=${(System.nanoTime()-encodeStart)/1000000}")
                             check(written==count){"AVC returned $written/$count frames"}
                             mux.stop()
                         }finally{
@@ -400,8 +418,13 @@ object ProjectStorageManager {
                         fps
                     }
                     progress(1f,"Checking playback • $w × $h")
+                    val checkStart=System.nanoTime()
                     VideoTarget.decodeCheck(tmp,samples)
+                    RunLog.event("MP4 attempt=$attempt decodeCheckMs=${(System.nanoTime()-checkStart)/1000000} totalBeforeSaveMs=${(System.nanoTime()-movieStart)/1000000}")
                     rateUsed
+                }catch(e:InterruptedException){
+                    Thread.currentThread().interrupt()
+                    throw e
                 }catch(e:Exception){
                     err=e;RunLog.error("avc attempt $attempt",e);continue
                 }catch(e:LinkageError){
@@ -424,7 +447,11 @@ object ProjectStorageManager {
     ): Result<String> {
         if(!isWebm)return runCatching{
             val renderer=BrushShaderVM()
-            movie(context,baseName,srcW,srcH,durationSec,verifyOnly,onProgress){b,dt->
+            // Reuse only a completely static frozen project. Custom programs and hidden
+            // tracks stay on the normal path so no temporal effect can be skipped.
+            val still=project!=null && project.book.layers.none{it.animated() || it.preview!=null}
+            movie(context,baseName,srcW,srcH,durationSec,verifyOnly,onProgress,
+                sourceRate=if(still)1 else 0,sourceCount=if(still)1 else 0,clearsTarget=(project!=null)){b,dt,_ ->
                 if(project!=null)project.frame(b,startTimeSec+dt,renderer,true,paperColor)
                 else renderCompositeFrame(b,layerBmp,temporalStrokes,paperColor,startTimeSec+dt,renderer)
             }

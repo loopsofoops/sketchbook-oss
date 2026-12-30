@@ -410,7 +410,7 @@ class SketchWorkspaceView(
         stepAndPaintLivePhysicsAgents()
         val motionBegin=System.nanoTime()
         val mesh=if(android.os.Build.VERSION.SDK_INT>=34 && canvas.isHardwareAccelerated)
-            (motionMesh?:MotionMesh().also{motionMesh=it}).also{it.begin()} else null
+            (motionMesh?:MotionMesh().also{motionMesh=it}).also{it.begin(activeTemporalStroke,parallel)} else null
         android.os.Trace.beginSection("SketchBook.layers")
         try{
             Layers.compose(canvas,project,timeSec,UnifiedBrushRenderer.shaderVM,pal.paperTint,mesh,viewMatrix.mapRadius(1f),

@@ -101,6 +101,9 @@ class MotionNodes {
         f[j + 11] = n.dabIndex.toFloat()
         b.revision++
         b.include(n.x, n.y, n.radius)
+        // An edited endpoint also changes the incoming ribbon in the next block.
+        if(index%32==31 && index/32+1<blocks.size)
+            blocks[index/32+1].include(n.x,n.y,n.radius)
     }
 
     operator fun get(index: Int): TemporalDabNode {
@@ -139,6 +142,21 @@ class MotionNodes {
         }
         result.size = size
         return result
+    }
+}
+
+/** A single-stroke mesh depends on the immutable material and every block read
+ * during construction, including an incoming ribbon endpoint. Avoid retaining
+ * an entire deleted stroke for one cached chunk. */
+internal class MotionRange(s:TemporalAnimatedStroke,private val start:Int,end:Int) {
+    private val owner=java.lang.ref.WeakReference(s)
+    private val offset=if(s.kernel==1 && start>0)start-1 else start
+    private val versions=IntArray(end-offset){s.nodes.blocks[offset+it].revision}
+
+    fun matches(s:TemporalAnimatedStroke,from:Int,to:Int):Boolean {
+        if(owner.get()!==s || start!=from || versions.size!=to-offset)return false
+        for(i in versions.indices)if(versions[i]!=s.nodes.blocks[offset+i].revision)return false
+        return true
     }
 }
 
