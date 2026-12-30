@@ -266,7 +266,7 @@ class SketchWorkspaceView(
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val subTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private data class HitZone(val id: String, val rect: RectF, val payload: Int = -1)
+    internal data class HitZone(val id: String, val rect: RectF, val payload: Int = -1)
     private val hitZones = mutableListOf<HitZone>()
     private var currentPopupBounds = RectF()
     private var presetScrollAreaBounds = RectF()
@@ -321,7 +321,7 @@ class SketchWorkspaceView(
             }
             InlineEditField.ANIM_DURATION_BOX -> {
                 animDurationInputStr = newText
-                val parsed = newText.toFloatOrNull()
+                val parsed = newText.replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }
                 if (parsed != null && parsed > 0f) {
                     animExportDurationSec = parsed.coerceIn(0.5f, 60f)
                     ProjectStorageManager.saveAnimDuration(context, animExportDurationSec)
@@ -338,7 +338,7 @@ class SketchWorkspaceView(
                 project.name = "Untitled-1"
             }
             if (activeInlineField == InlineEditField.ANIM_DURATION_BOX) {
-                val parsed = animDurationInputStr.toFloatOrNull()
+                val parsed = animDurationInputStr.replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }
                 animExportDurationSec = (parsed ?: animExportDurationSec).coerceIn(0.5f, 60f)
                 animDurationInputStr = formatDurationClean(animExportDurationSec)
                 ProjectStorageManager.saveAnimDuration(context, animExportDurationSec)
@@ -623,8 +623,20 @@ class SketchWorkspaceView(
 
     private fun drawButton1MainMenu(canvas: Canvas, left: Float, top: Float, sx: Float, pal: ModUiPalette) {
         val panelW = 622f * sx
-        val rowH = 119f * sx
-        val totalRows = 7
+        data class MenuItem(val id: String, val label: String, val clickable: Boolean)
+        val items = listOf(
+            MenuItem("MENU_NEW_SKETCH", "New Sketch", true),
+            MenuItem("MENU_SAVE", "Save", true),
+            MenuItem("ANIMATION_LENGTH", "Save video & GIF", true),
+            MenuItem("ANIMATION_FORMATS", "", false),
+            MenuItem("MENU_IMPORT", "Import from Files", true),
+            MenuItem("MENU_PREFS", "Preferences", true),
+            MenuItem("MENU_SHARE", "Share / Export", true),
+            MenuItem("MENU_MODS", "Mods", true)
+        )
+
+        val totalRows = items.size + 1
+        val rowH = min(119f * sx, (height - top).coerceAtLeast(0f) / totalRows)
         val panelH = rowH * totalRows
         val right = left + panelW
         val bottom = top + panelH
@@ -666,16 +678,6 @@ class SketchWorkspaceView(
         borderPaint.color = pal.borderColor
         canvas.drawLine(left, r0Bot, right, r0Bot, borderPaint)
 
-        data class MenuItem(val id: String, val label: String, val clickable: Boolean)
-        val items = listOf(
-            MenuItem("MENU_NEW_SKETCH", "New Sketch", true),
-            MenuItem("MENU_SAVE", "Save", true),
-            MenuItem("MENU_IMPORT", "Import from Files", true),
-            MenuItem("MENU_PREFS", "Preferences", true),
-            MenuItem("MENU_SHARE", "Share / Export", true),
-            MenuItem("MENU_MODS", "Mods", true)
-        )
-
         for ((idx, item) in items.withIndex()) {
             val ry = r0Bot + idx * rowH
             val cy = ry + rowH / 2f
@@ -683,6 +685,57 @@ class SketchWorkspaceView(
             val iconSize = 46f * sx
 
             when (item.id) {
+                "ANIMATION_LENGTH" -> {
+                    bgPaint.color = pal.popupHeaderBg
+                    canvas.drawRect(left, ry, right, ry + rowH, bgPaint)
+                    Marks.draw(canvas, "movie", iconX, cy, 56f * sx, pal.iconTint)
+                    textPaint.color = pal.textPrimary
+                    textPaint.textSize = 35f * sx
+                    textPaint.textAlign = Paint.Align.LEFT
+                    textPaint.isFakeBoldText = false
+                    canvas.drawText(item.label, left + 110f * sx, cy + 12f * sx, textPaint)
+
+                    val field = RectF(right - 174f * sx, cy - rowH * .34f,
+                        right - 22f * sx, cy + rowH * .34f)
+                    bgPaint.color = pal.inputBg
+                    canvas.drawRect(field, bgPaint)
+                    borderPaint.color = pal.borderColor
+                    borderPaint.strokeWidth = 2f * sx
+                    canvas.drawRect(field, borderPaint)
+                    if (activeInlineField != InlineEditField.ANIM_DURATION_BOX) {
+                        textPaint.textAlign = Paint.Align.CENTER
+                        textPaint.textSize = 33f * sx
+                        textPaint.color = pal.accentColor
+                        canvas.drawText(formatDurationClean(animExportDurationSec) + " s",
+                            field.centerX(), cy + 11f * sx, textPaint)
+                    }
+                    hitZones.add(HitZone("EDIT_ANIM_DURATION_BOX", RectF(field.left, ry, right, ry + rowH)))
+                    continue
+                }
+                "ANIMATION_FORMATS" -> {
+                    // Tap a format to save directly. Sharing is opt-in in Share / Export.
+                    val formats = listOf("MP4", "WebM", "GIF")
+                    textPaint.textAlign = Paint.Align.CENTER
+                    textPaint.color = pal.accentColor
+                    textPaint.isFakeBoldText = false
+                    borderPaint.color = pal.borderColor
+                    for ((i, format) in formats.withIndex()) {
+                        val rect = RectF(left + panelW * i / formats.size, ry,
+                            left + panelW * (i + 1) / formats.size, ry + rowH)
+                        if (i > 0) canvas.drawLine(rect.left, ry + rowH * .2f,
+                            rect.left, ry + rowH * .8f, borderPaint)
+                        val limited = format == "GIF" && animExportDurationSec > 30f
+                        textPaint.textSize = 37f * sx
+                        canvas.drawText(format, rect.centerX(), cy + (if (limited) -1f else 13f) * sx, textPaint)
+                        if (limited) {
+                            textPaint.textSize = 25f * sx
+                            canvas.drawText("30 s max", rect.centerX(), cy + 32f * sx, textPaint)
+                        }
+                        hitZones.add(HitZone("ACTION_SAVE_ANIM_" + format.uppercase(), rect))
+                    }
+                    canvas.drawLine(left, ry + rowH, right, ry + rowH, borderPaint)
+                    continue
+                }
                 "MENU_NEW_SKETCH" -> SketchIcons.drawPlusIcon(canvas, iconX, cy, iconSize, pal.iconTint)
                 "MENU_SAVE" -> SketchIcons.drawSaveIcon(canvas, iconX, cy, iconSize, pal.iconTint)
                 "MENU_IMPORT" -> SketchIcons.drawImportIcon(canvas, iconX, cy, iconSize, pal.iconTint)
@@ -2161,7 +2214,7 @@ class SketchWorkspaceView(
         }
     }
 
-    private fun findHitZone(x: Float, y: Float): HitZone? {
+    internal fun findHitZone(x: Float, y: Float): HitZone? {
         for (i in hitZones.size - 1 downTo 0) {
             if (hitZones[i].rect.contains(x, y)) return hitZones[i]
         }
