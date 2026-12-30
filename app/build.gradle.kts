@@ -56,6 +56,27 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
 
+// Stage the Android framework before the CI test JVM starts. Keep these JARs
+// off the normal classpath and out of the APK. Local builds retain Maven resolution.
+if (System.getenv("GITHUB_ACTIONS") == "true") {
+    val sdkCache = gradle.gradleUserHomeDir.resolve("caches/sketchbook-oss/robolectric-4.14.1")
+    val sdkScript = file("ci/prepare_robolectric.py")
+    val prepareSdks = tasks.register<Exec>("prepareRobolectricSdks") {
+        inputs.file(sdkScript)
+        // Always validate the restored cache, including after an interrupted download.
+        commandLine("python3", sdkScript.absolutePath, sdkCache.absolutePath)
+    }
+    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+        dependsOn(prepareSdks)
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", sdkCache.absolutePath)
+        systemProperty("robolectric.usePreinstrumentedJars", "true")
+        testLogging {
+            exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        }
+    }
+}
+
 // The existing workflow invokes assembleRelease directly.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
